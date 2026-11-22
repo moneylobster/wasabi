@@ -926,6 +926,18 @@ For silent progression, set :silent-refresh in state before calling."
    ((memq status-type '(awaiting-connection qr paired already-connected ready error disconnected))
     nil)))
 
+(defun wasabi--resume-after-reconnect ()
+  "Fetch data again after WhatsApp reconnects.
+
+A disconnect replaces the chat list with its message, so this is a
+visible refresh: clear any background-refresh flag and run the fetch
+chain again."
+  (map-put! (wasabi--state) :connected t)
+  (map-put! (wasabi--state) :silent-refresh nil)
+  (wasabi--initialize :wasabi-buffer (map-elt (wasabi--state) :wasabi-buffer)
+                      :status-type 'fetch-contacts
+                      :status-message (wasabi--make-loading-message)))
+
 (defun wasabi--make-icon-message (message)
   "Make MESSAGE with icon."
   (concat
@@ -1345,11 +1357,9 @@ Calls ON-FAILURE with error if download fails."
                              (wasabi--log "Connected to WhatsApp")
                              ;; Resume initialization after connection
                              (let ((status-type (map-nested-elt (wasabi--state) '(:status :type))))
-                               (when (memq status-type '(awaiting-connection already-connected qr paired))
+                               (when (memq status-type '(awaiting-connection already-connected qr paired disconnected))
                                  (wasabi--log "Resuming initialization after connection")
-                                 (wasabi--initialize :wasabi-buffer (map-elt (wasabi--state) :wasabi-buffer)
-                                                     :status-type 'fetch-contacts
-                                                     :status-message (wasabi--make-loading-message)))))
+                                 (wasabi--resume-after-reconnect))))
                             ((equal (map-elt notification 'method) "LoggedOut")
                              (map-put! (wasabi--state) :connected nil)
                              (wasabi--log "Logged out, disconnecting and reconnecting for QR code")
@@ -1415,6 +1425,14 @@ Calls ON-FAILURE with error if download fails."
                                     (chat-jid (wasabi--jid-string (map-elt p-info 'Chat)))
                                     ;; Must capture contacts before with-current-buffer.
                                     (contacts (map-elt (wasabi--state) :contacts)))
+                               ;; A message means the connection is up.  A
+                               ;; transient disconnect that never announced
+                               ;; its recovery must not leave the dashboard
+                               ;; saying "Disconnected".
+                               (when (eq (map-nested-elt (wasabi--state) '(:status :type))
+                                         'disconnected)
+                                 (wasabi--log "Message arrived while disconnected; resuming")
+                                 (wasabi--resume-after-reconnect))
                                ;; Learn this chat's LID/phone-number pairing before
                                ;; anything routes on the JID, or the message lands
                                ;; in a duplicate chat instead of the open one.
@@ -1522,6 +1540,13 @@ Calls ON-FAILURE with error if download fails."
                               :type 'error
                               :message (wasabi--refresh-error
                                         :message "Pairing with WhatsApp failed.")))
+                            ((equal (map-elt notification 'method) "KeepAliveRestored")
+                             (map-put! (wasabi--state) :connected t)
+                             (wasabi--log "Keep-alive restored")
+                             (let ((status-type (map-nested-elt (wasabi--state) '(:status :type))))
+                               (when (memq status-type '(disconnected error))
+                                 (wasabi--log "Resuming initialization after keep-alive restored")
+                                 (wasabi--resume-after-reconnect))))
                             ;; Keep-alive timeout is transient once connected
                             ;; (whatsmeow reconnects and emits KeepAliveRestored),
                             ;; but while still loading it can strand us. Only
@@ -1720,20 +1745,26 @@ Optional SILENT suppresses visual messaging during status change."
   (wasabi--log "Status change: %s \"%s\"" type message)
   (unless (derived-mode-p 'wasabi-mode)
     (error "Not in a chats buffer"))
-  (map-put! (wasabi--state) :status
-            (wasabi--make-status :type type :message message :silent silent))
-  ;; A background refresh is over once we are ready again.  Set to nil
-  ;; rather than deleted: `map-put!' can only update a key an alist
-  ;; already has, so removing it would break the next refresh.
-  (when (eq type 'ready)
-    (map-put! (wasabi--state) :silent-refresh nil))
-  ;; A silent background re-fetch must not take the header away from a
-  ;; chat list that stays on screen.  Leave it as it is: the sync
-  ;; indicator already names the refresh.
-  (if (eq type 'ready)
-      (wasabi--update-header-line)
-    (unless silent
-      (setq header-line-format nil)))
+  (let ((previous (map-elt (wasabi--state) :status)))
+    (map-put! (wasabi--state) :status
+              (wasabi--make-status :type type :message message :silent silent))
+    ;; A background refresh is over once we are ready again.  Set to nil
+    ;; rather than deleted: `map-put!' can only update a key an alist
+    ;; already has, so removing it would break the next refresh.
+    (when (eq type 'ready)
+      (map-put! (wasabi--state) :silent-refresh nil))
+    (cond
+     ((eq type 'ready)
+      (wasabi--update-header-line))
+     (silent
+      ;; A silent re-fetch names itself in the header, but only while
+      ;; the chat list, rather than a foreground error, is on screen.
+      (when (or (null previous)
+                (eq (map-elt previous :type) 'ready)
+                (map-elt previous :silent))
+        (wasabi--update-header-line)))
+     (t
+      (setq header-line-format nil))))
   (cond
    ;; A background sync says it is ready again every time a batch lands;
    ;; draw the list once the burst is over rather than once per batch.
@@ -2322,23 +2353,24 @@ burst into one redraw, as elfeed does with its search buffer."
                                    (wasabi--refresh)))))))))))
 
 (defun wasabi--schedule-chat-index-refresh ()
-  "Fetch the chat index again once messages stop arriving.
+  "Fetch the chat index again soon after messages arrive.
 
 Every incoming message used to fetch it, so a sync meant a fetch, a
-parse and a redraw per message."
-  (when wasabi--index-refresh-timer
-    (cancel-timer wasabi--index-refresh-timer))
-  (let ((buffer (current-buffer)))
-    (setq wasabi--index-refresh-timer
-          (run-at-time wasabi-index-refresh-delay nil
-                       (lambda ()
-                         (when (buffer-live-p buffer)
-                           (with-current-buffer buffer
-                             (setq wasabi--index-refresh-timer nil)
-                             (when (and (derived-mode-p 'wasabi-mode)
-                                        wasabi--state)
-                               (wasabi--send-chat-history-request
-                                :chat-jid "index")))))))))
+parse and a redraw per message.  The first message in a burst schedules
+one; further messages leave it alone, so a long sync still redraws
+periodically instead of waiting for a lull."
+  (unless wasabi--index-refresh-timer
+    (let ((buffer (current-buffer)))
+      (setq wasabi--index-refresh-timer
+            (run-at-time wasabi-index-refresh-delay nil
+                         (lambda ()
+                           (when (buffer-live-p buffer)
+                             (with-current-buffer buffer
+                               (setq wasabi--index-refresh-timer nil)
+                               (when (and (derived-mode-p 'wasabi-mode)
+                                          wasabi--state)
+                                 (wasabi--send-chat-history-request
+                                  :chat-jid "index"))))))))))
 
 (defun wasabi--state ()
   "Get shell state or fail in an incompatible buffer."

@@ -27,6 +27,16 @@
            (cancel-timer timer)))
        (kill-buffer buffer))))
 
+(defun wasabi-sync-test--notification-handler ()
+  "Return the handler `wasabi--initialize-subscriptions' installs."
+  (let (handler)
+    (cl-letf (((symbol-function 'acp-subscribe-to-errors) #'ignore)
+              ((symbol-function 'acp-subscribe-to-notifications)
+               (lambda (&rest args)
+                 (setq handler (plist-get args :on-notification)))))
+      (wasabi--initialize-subscriptions))
+    handler))
+
 (ert-deftest wasabi-sync-test-nothing-syncing-by-default ()
   (wasabi-sync-test--with-buffer
     (should-not (wasabi--syncing))))
@@ -156,6 +166,89 @@
     ;; A status meant to be seen ends the silent refresh and is drawn.
     (wasabi--set-status :type 'error :message "Something broke")
     (should (string-match-p "Something broke" (buffer-string)))))
+
+(ert-deftest wasabi-sync-test-silent-status-shows-the-indicator ()
+  (wasabi-sync-test--with-buffer
+    (wasabi--set-status :type 'ready :message nil)
+    ;; OfflineSyncCompleted clears the label before starting a silent
+    ;; re-fetch, so the status change has to put the indicator back.
+    (wasabi--set-syncing nil)
+    (map-put! wasabi--state :silent-refresh t)
+    (wasabi--set-status :type 'fetch-contacts
+                        :message "Loading..." :silent t)
+    (should (string-match-p "refreshing"
+                            (substring-no-properties header-line-format)))))
+
+(ert-deftest wasabi-sync-test-silent-status-keeps-a-foreground-error ()
+  (wasabi-sync-test--with-buffer
+    (wasabi--set-status :type 'ready :message nil)
+    (wasabi--set-status :type 'error :message "Something broke")
+    (should-not header-line-format)
+    ;; A chain that continues after a foreground error must not put a
+    ;; header line over the error screen.
+    (map-put! wasabi--state :silent-refresh t)
+    (wasabi--set-status :type 'fetch-contacts
+                        :message "Loading..." :silent t)
+    (should-not header-line-format)
+    (should (string-match-p "Something broke" (buffer-string)))))
+
+(ert-deftest wasabi-sync-test-reconnect-resumes-from-disconnected ()
+  (wasabi-sync-test--with-buffer
+    (map-put! wasabi--state :client 'fake)
+    (wasabi--set-status :type 'disconnected :message "Disconnected")
+    (map-put! wasabi--state :connected nil)
+    (map-put! wasabi--state :silent-refresh t)
+    (cl-letf (((symbol-function 'acp-send-request) #'ignore))
+      (wasabi--resume-after-reconnect))
+    (should (eq (map-nested-elt (wasabi--state) '(:status :type)) 'fetch-contacts))
+    (should (map-elt wasabi--state :connected))
+    (should-not (map-elt wasabi--state :silent-refresh))
+    (should (string-match-p "Loading" (buffer-string)))))
+
+(ert-deftest wasabi-sync-test-message-while-disconnected-resumes ()
+  (wasabi-sync-test--with-buffer
+    (map-put! wasabi--state :client 'fake)
+    (wasabi--set-status :type 'disconnected :message "Disconnected")
+    (let* ((handler (wasabi-sync-test--notification-handler))
+           (info (list (cons 'Chat "1@s.whatsapp.net")
+                       (cons 'Timestamp "2025-11-22T12:00:00Z")))
+           (message (list (cons 'conversation "hi")))
+           (notification
+            (list (cons 'method "Message")
+                  (cons 'params
+                        (list (cons 'event
+                                    (list (cons 'Message message)
+                                          (cons 'Info info))))))))
+      (cl-letf (((symbol-function 'acp-send-request) #'ignore)
+                ((symbol-function 'wasabi--save-jid-aliases-soon) #'ignore)
+                ((symbol-function 'wasabi--schedule-chat-index-refresh) #'ignore)
+                ((symbol-function 'wasabi-chat--change) (lambda (&rest _) nil))
+                ((symbol-function 'wasabi-chat--parse-notification) (lambda (&rest _) nil)))
+        (funcall handler notification)))
+    (should (eq (map-nested-elt (wasabi--state) '(:status :type)) 'fetch-contacts))
+    (should (map-elt wasabi--state :connected))))
+
+(ert-deftest wasabi-sync-test-keep-alive-restored-resumes ()
+  (wasabi-sync-test--with-buffer
+    (map-put! wasabi--state :client 'fake)
+    (wasabi--set-status :type 'disconnected :message "Disconnected")
+    (let ((handler (wasabi-sync-test--notification-handler)))
+      (cl-letf (((symbol-function 'acp-send-request) #'ignore))
+        (funcall handler '((method . "KeepAliveRestored")))))
+    (should (eq (map-nested-elt (wasabi--state) '(:status :type)) 'fetch-contacts))
+    (should (map-elt wasabi--state :connected))))
+
+(ert-deftest wasabi-sync-test-index-refresh-is-throttled ()
+  (wasabi-sync-test--with-buffer
+    (let ((scheduled 0))
+      (cl-letf (((symbol-function 'run-at-time)
+                 (lambda (&rest _)
+                   (setq scheduled (1+ scheduled))
+                   'timer)))
+        (wasabi--schedule-chat-index-refresh)
+        (wasabi--schedule-chat-index-refresh)
+        (should (= scheduled 1)))
+      (setq wasabi--index-refresh-timer nil))))
 
 (ert-deftest wasabi-sync-test-index-failure-during-startup-shows-error ()
   (wasabi-sync-test--with-buffer
