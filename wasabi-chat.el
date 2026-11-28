@@ -56,6 +56,7 @@
 (declare-function wasabi--group-jid-p "wasabi")
 (declare-function wasabi--jid-identifier "wasabi")
 (declare-function wasabi--jid-string "wasabi")
+(declare-function wasabi--jid-variants "wasabi")
 (declare-function wasabi--learn-from-message-info "wasabi")
 (declare-function wasabi--parse-timestamp "wasabi")
 (declare-function wasabi--push-name "wasabi")
@@ -402,6 +403,43 @@ Returns string like \"Hello\" or \"[image]\"."
     "[reaction]")
    (t (wasabi-chat--label p-message))))
 
+(defun wasabi-chat--mention-context (p-message)
+  "Return P-MESSAGE's contextInfo, or nil."
+  (let* ((message (wasabi-chat--unwrap p-message))
+         (type (wasabi-chat--message-type message)))
+    (and type
+         (map-nested-elt message (list type 'contextInfo)))))
+
+(defun wasabi-chat--mention-pairs (p-message contacts)
+  "Return TOKEN . NAME replacements for P-MESSAGE's mentions.
+TOKEN is what WhatsApp wrote in the text, NAME what to show instead.
+CONTACTS resolves each mentioned JID."
+  (let ((pairs '()))
+    (dolist (jid (append (map-nested-elt (wasabi-chat--mention-context p-message)
+                                         '(mentionedJID))
+                         nil))
+      (when-let ((jid (wasabi--jid-string jid)))
+        (let ((name (or (wasabi--contact-display-name jid contacts)
+                        (wasabi--jid-identifier jid))))
+          (dolist (variant (seq-uniq (cons jid (wasabi--jid-variants jid))))
+            (when-let ((id (wasabi--jid-identifier variant)))
+              (push (cons (concat "@" id) (concat "@" name)) pairs))
+            (when-let ((full (wasabi--normalize-jid variant)))
+              (push (cons (concat "@" full) (concat "@" name)) pairs))))))
+    (seq-uniq pairs (lambda (a b) (equal (car a) (car b))))))
+
+(defun wasabi-chat--mention-names (text p-message contacts)
+  "Return TEXT with P-MESSAGE's @mentions replaced by display names.
+TEXT is the already parsed message content; CONTACTS resolves JIDs."
+  (let ((pairs (wasabi-chat--mention-pairs p-message contacts)))
+    (when pairs
+      (dolist (pair (sort pairs (lambda (a b)
+                                  (> (length (car a)) (length (car b))))))
+        (setq text (replace-regexp-in-string
+                    (concat (regexp-quote (car pair)) "\\_>")
+                    (cdr pair) text t t))))
+    text))
+
 (cl-defun wasabi-chat--parse-sender-name (p-data p-sender-jid &key contacts contact-name)
   "Parse sender name from P-DATA and P-SENDER-JID.
 CONTACTS is the internal contacts alist for name resolution.
@@ -448,19 +486,23 @@ REACTIONS is a hash table of message-id -> list of reactions."
                    (p-sender-jid (map-nested-elt p-data '(Info Sender)))
                    (p-sender-name (wasabi-chat--parse-sender-name p-data p-sender-jid
                                                                   :contacts contacts
-                                                                  :contact-name contact-name)))
+                                                                  :contact-name contact-name))
+                   (content (wasabi-chat--mention-names
+                             (wasabi-chat--parse-content (map-elt p-data 'Message))
+                             (map-elt p-data 'Message)
+                             contacts)))
               (if (and msg-id reactions (map-elt reactions msg-id))
                   `((:message-id . ,msg-id)
                     (:sender-name . ,p-sender-name)
                     (:timestamp . ,p-timestamp)
                     (:time . ,time)
-                    (:content . ,(wasabi-chat--parse-content (map-elt p-data 'Message)))
+                    (:content . ,content)
                     (:reactions . ,(reverse (map-elt reactions msg-id))))
                 `((:message-id . ,msg-id)
                   (:sender-name . ,p-sender-name)
                   (:timestamp . ,p-timestamp)
                   (:time . ,time)
-                  (:content . ,(wasabi-chat--parse-content (map-elt p-data 'Message))))))))
+                  (:content . ,content))))))
       ;; Fallback: parse from basic fields (outgoing messages without data_json)
       (let* ((is-from-me (string= (map-elt p-message 'sender_jid) "me"))
              (sender-name (if is-from-me "Me" (or contact-name chat-jid)))
@@ -516,7 +558,10 @@ Returns nil for bookkeeping that is no message; see `wasabi-chat--silent-p'."
       `((:sender-name . ,sender-name)
         (:timestamp . ,timestamp)
         (:time . ,(wasabi--parse-timestamp timestamp))
-        (:content . ,(wasabi-chat--parse-content p-message))
+        (:content . ,(wasabi-chat--mention-names
+                      (wasabi-chat--parse-content p-message)
+                      p-message
+                      contacts))
         (:message-id . ,(map-elt p-info 'ID))
         (:from-me . ,(and is-from-me t))
         (:sender-jid . ,(wasabi--jid-string sender-jid))

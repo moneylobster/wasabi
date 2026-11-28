@@ -271,6 +271,72 @@
                                      "2026-11-01T12:02:00Z"))))))
       (delete-directory wasabi-data-dir t))))
 
+;;; Mentions
+
+(ert-deftest wasabi-chat-test-stored-mention-uses-contact-name ()
+  (let* ((jid "5511999999999@s.whatsapp.net")
+         (contacts (list (cons (intern jid) '((:full-name . "Ana Souza")))))
+         (p-data `((Info . ((ID . "M1")
+                            (Chat . "5511888888888@s.whatsapp.net")
+                            (Sender . ,jid)
+                            (Timestamp . "2026-11-01T12:00:00Z")))
+                   (Message . ((extendedTextMessage
+                                . ((text . "@5511999999999 hi")
+                                   (contextInfo
+                                    . ((mentionedJID . [,jid])))))))))
+         (row `((message_id . "M1")
+                (chat_jid . "5511888888888@s.whatsapp.net")
+                (sender_jid . ,jid)
+                (message_type . "text")
+                (timestamp . "2026-11-01T12:00:00Z")
+                (data_json . ,(json-encode p-data)))))
+    (let ((message (wasabi-chat--parse-message
+                    row
+                    :chat-jid "5511888888888@s.whatsapp.net"
+                    :contact-name "Group"
+                    :contacts contacts)))
+      (should (equal (map-elt message :content) "@Ana Souza hi")))))
+
+(ert-deftest wasabi-chat-test-live-mention-uses-contact-name ()
+  (let* ((jid "5511999999999@s.whatsapp.net")
+         (contacts (list (cons (intern jid) '((:full-name . "Ana Souza")))))
+         (parsed (wasabi-chat--parse-notification
+                  :p-message `((extendedTextMessage
+                                . ((text . "@5511999999999 hi")
+                                   (contextInfo
+                                    . ((mentionedJID . [,jid]))))))
+                  :p-info `((Chat . "5511888888888@s.whatsapp.net")
+                            (Sender . ,jid)
+                            (PushName . "Ana")
+                            (IsFromMe . nil)
+                            (Timestamp . "2026-11-01T12:00:00Z")
+                            (ID . "L1"))
+                  :contact-name "Group"
+                  :chat-jid "5511888888888@s.whatsapp.net"
+                  :contacts contacts)))
+    (should (equal (map-elt parsed :content) "@Ana Souza hi"))))
+
+(ert-deftest wasabi-chat-test-mention-falls-back-to-push-name ()
+  (let* ((jid "5511777777777@s.whatsapp.net")
+         (wasabi--push-names-table (make-hash-table :test 'equal))
+         (p-message `((extendedTextMessage
+                       . ((text . "@5511777777777 hi")
+                          (contextInfo . ((mentionedJID . [,jid]))))))))
+    (wasabi--learn-push-name jid "Beto")
+    (should (equal (wasabi-chat--mention-names
+                    (wasabi-chat--parse-content p-message)
+                    p-message
+                    nil)
+                   "@~Beto hi"))))
+
+(ert-deftest wasabi-chat-test-mention-needs-context ()
+  ;; A stray @number is text, not a mention.
+  (should (equal (wasabi-chat--mention-names
+                  "@5511999999999 hi"
+                  '((extendedTextMessage . ((text . "@5511999999999 hi"))))
+                  nil)
+                 "@5511999999999 hi")))
+
 ;;; Image type detection
 
 (ert-deftest wasabi-chat-test-image-type-from-data ()
