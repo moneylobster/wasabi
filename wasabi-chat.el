@@ -183,6 +183,32 @@ encryption keys going round.  Edits and deletions are taken out before
 this is asked."
   (memq (wasabi-chat--message-type p-message) '(nil protocolMessage)))
 
+(defvar wasabi-chat--p-data-cache nil
+  "When non-nil, a hash table of protocol messages to parsed data_json.
+Bound around one `wasabi-chat--parse-messages' pass, so a row's JSON is
+parsed once and shared by reactions, changes, receipts and replies.")
+
+(defun wasabi-chat--parse-data-json (data-json)
+  "Parse DATA-JSON into an alist, or return nil when there is none."
+  (when (and (stringp data-json) (not (string-empty-p data-json)))
+    (ignore-errors
+      (json-parse-string data-json :object-type 'alist
+                         :null-object nil :false-object nil))))
+
+(defun wasabi-chat--p-data (p-message)
+  "Return P-MESSAGE's parsed data_json, or nil.
+Within `wasabi-chat--parse-messages' the result is cached, so the same
+row is not parsed again for reactions, changes, receipts or replies."
+  (if wasabi-chat--p-data-cache
+      (let ((cached (gethash p-message wasabi-chat--p-data-cache 'missing)))
+        (if (eq cached 'missing)
+            (let ((data (wasabi-chat--parse-data-json
+                         (map-elt p-message 'data_json))))
+              (puthash p-message data wasabi-chat--p-data-cache)
+              data)
+          cached))
+    (wasabi-chat--parse-data-json (map-elt p-message 'data_json))))
+
 (defun wasabi-chat--map-link (location)
   "Return a map link for the protocol LOCATION, or nil without one."
   (let ((latitude (map-elt location 'degreesLatitude))
@@ -398,18 +424,17 @@ CONTACT-NAME is an optional fallback name."
 
 (cl-defun wasabi-chat--parse-message (p-message &key chat-jid contact-name contacts reactions)
   "Parse a protocol message (from database) into internal display format.
-Returns alist with :sender-name, :timestamp, :content, :message-id, and :reactions.
+Returns alist with :sender-name, :timestamp, :time, :content,
+:message-id, and :reactions.
 Returns nil for reaction messages (they're handled separately).
 CONTACTS should be internal contacts alist for sender name resolution.
 REACTIONS is a hash table of message-id -> list of reactions."
-  (let* ((data-json (map-elt p-message 'data_json))
+  (let* ((p-data (wasabi-chat--p-data p-message))
          (timestamp (map-elt p-message 'timestamp))
          (msg-id (map-elt p-message 'message_id)))
-    (if (and data-json (not (string-empty-p data-json)))
+    (if p-data
         ;; Parse from data_json (preferred - has full info)
-        (let ((p-data (json-parse-string data-json :object-type 'alist
-                                         :null-object nil
-                                         :false-object nil)))
+        (progn
           ;; Stored history carries the same Info as a live event, so use
           ;; it to learn LID/phone-number pairings for chats we have not
           ;; seen a message in yet.
@@ -418,23 +443,28 @@ REACTIONS is a hash table of message-id -> list of reactions."
           ;; bookkeeping that is no message at all.
           (unless (or (map-nested-elt p-data '(Message reactionMessage))
                       (wasabi-chat--silent-p (map-elt p-data 'Message)))
-            (let* ((p-sender-jid (map-nested-elt p-data '(Info Sender)))
+            (let* ((p-timestamp (map-nested-elt p-data '(Info Timestamp)))
+                   (time (wasabi--parse-timestamp p-timestamp))
+                   (p-sender-jid (map-nested-elt p-data '(Info Sender)))
                    (p-sender-name (wasabi-chat--parse-sender-name p-data p-sender-jid
                                                                   :contacts contacts
                                                                   :contact-name contact-name)))
               (if (and msg-id reactions (map-elt reactions msg-id))
                   `((:message-id . ,msg-id)
                     (:sender-name . ,p-sender-name)
-                    (:timestamp . ,(map-nested-elt p-data '(Info Timestamp)))
+                    (:timestamp . ,p-timestamp)
+                    (:time . ,time)
                     (:content . ,(wasabi-chat--parse-content (map-elt p-data 'Message)))
                     (:reactions . ,(reverse (map-elt reactions msg-id))))
                 `((:message-id . ,msg-id)
                   (:sender-name . ,p-sender-name)
-                  (:timestamp . ,(map-nested-elt p-data '(Info Timestamp)))
+                  (:timestamp . ,p-timestamp)
+                  (:time . ,time)
                   (:content . ,(wasabi-chat--parse-content (map-elt p-data 'Message))))))))
       ;; Fallback: parse from basic fields (outgoing messages without data_json)
       (let* ((is-from-me (string= (map-elt p-message 'sender_jid) "me"))
              (sender-name (if is-from-me "Me" (or contact-name chat-jid)))
+             (time (wasabi--parse-timestamp timestamp))
              (content (wasabi-chat--stored-content p-message))
              (reactions (when (and msg-id reactions)
                           (map-elt reactions msg-id))))
@@ -442,23 +472,26 @@ REACTIONS is a hash table of message-id -> list of reactions."
             `((:message-id . ,msg-id)
               (:sender-name . ,sender-name)
               (:timestamp . ,timestamp)
+              (:time . ,time)
               (:content . ,content)
               (:reactions . ,(reverse reactions)))
           `((:message-id . ,msg-id)
             (:sender-name . ,sender-name)
             (:timestamp . ,timestamp)
+            (:time . ,time)
             (:content . ,content)))))))
 
 (cl-defun wasabi-chat--parse-notification (&key p-message p-info contact-name chat-jid contacts)
   "Parse protocol notification P-MESSAGE and P-INFO into internal format.
 CONTACT-NAME is the chat's display name, CHAT-JID its JID, and CONTACTS
 the internal contacts alist used to resolve the sender.
-Returns alist with :sender-name, :timestamp and :content.
+Returns alist with :sender-name, :timestamp, :time and :content.
 For reaction messages, also includes :is-reaction, :target-id and :emoji.
 Returns nil for bookkeeping that is no message; see `wasabi-chat--silent-p'."
   (unless (wasabi-chat--silent-p p-message)
   (let* ((is-from-me (map-elt p-info 'IsFromMe))
          (sender-jid (map-elt p-info 'Sender))
+         (timestamp (map-elt p-info 'Timestamp))
          (push-name (map-elt p-info 'PushName))
          (is-group (or (map-elt p-info 'IsGroup)
                        (wasabi--group-jid-p chat-jid)))
@@ -481,7 +514,8 @@ Returns nil for bookkeeping that is no message; see `wasabi-chat--silent-p'."
           (:sender-name . ,sender-name))
       ;; Regular message
       `((:sender-name . ,sender-name)
-        (:timestamp . ,(map-elt p-info 'Timestamp))
+        (:timestamp . ,timestamp)
+        (:time . ,(wasabi--parse-timestamp timestamp))
         (:content . ,(wasabi-chat--parse-content p-message))
         (:message-id . ,(map-elt p-info 'ID))
         (:from-me . ,(and is-from-me t))
@@ -493,13 +527,7 @@ Returns nil for bookkeeping that is no message; see `wasabi-chat--silent-p'."
   "Return what a read receipt for the stored P-MESSAGE needs to know.
 That is whether we sent it, who did, and the chat it is filed under,
 falling back to CHAT-JID."
-  (let* ((data-json (map-elt p-message 'data_json))
-         (info (when (and (stringp data-json) (not (string-empty-p data-json)))
-                 (ignore-errors
-                   (map-elt (json-parse-string data-json :object-type 'alist
-                                               :null-object nil
-                                               :false-object nil)
-                            'Info)))))
+  (let ((info (map-elt (wasabi-chat--p-data p-message) 'Info)))
     (list (cons :from-me (if info
                              (and (map-elt info 'IsFromMe) t)
                            (equal (map-elt p-message 'sender_jid) "me")))
@@ -687,11 +715,7 @@ and :text, a summary of it."
 (defun wasabi-chat--reply-fields (p-message)
   "Return what replying to, or quoting, stored P-MESSAGE needs.
 That is :from-me, :sender-jid and, when it is itself a reply, :quote."
-  (let* ((data-json (map-elt p-message 'data_json))
-         (p-data (when (and (stringp data-json) (not (string-empty-p data-json)))
-                   (ignore-errors
-                     (json-parse-string data-json :object-type 'alist
-                                        :null-object nil :false-object nil))))
+  (let* ((p-data (wasabi-chat--p-data p-message))
          (info (map-elt p-data 'Info))
          (from-me (if info
                       (and (map-elt info 'IsFromMe) t)
@@ -810,11 +834,7 @@ CONTACTS is used to resolve sender names."
   (let ((reactions (make-hash-table :test 'equal))
         (found '()))
     (dolist (p-msg (append p-messages nil))
-      (when-let* ((data-json (map-elt p-msg 'data_json))
-                  ((not (string-empty-p data-json)))
-                  (p-data (json-parse-string data-json :object-type 'alist
-                                             :null-object nil
-                                             :false-object nil))
+      (when-let* ((p-data (wasabi-chat--p-data p-msg))
                   ((map-nested-elt p-data '(Message reactionMessage)))
                   (p-target-id (map-nested-elt p-data '(Message reactionMessage key ID)))
                   (p-sender-jid (map-nested-elt p-data '(Info Sender)))
@@ -848,11 +868,29 @@ are in the order they were made, or NEWEST-FIRST."
         (append new others)
       (append others new))))
 
+(defun wasabi-chat--message-time (message)
+  "Return MESSAGE's parsed time, or nil.
+Parsed messages carry it in :time; fall back to :timestamp for a
+message built by hand."
+  (if (assq :time message)
+      (cdr (assq :time message))
+    (wasabi--parse-timestamp (map-elt message :timestamp))))
+
+(defun wasabi-chat--message-older-p (a b)
+  "Return non-nil when internal message A precedes B.
+Unreadable times sort first, as `wasabi--timestamp-older-p' does."
+  (let ((ta (wasabi-chat--message-time a))
+        (tb (wasabi-chat--message-time b)))
+    (cond ((and ta tb) (time-less-p ta tb))
+          (tb t)
+          (t nil))))
+
 (cl-defun wasabi-chat--parse-messages (p-messages &key chat-jid contact-name contacts)
   "Parse array of protocol messages into list of internal display messages.
 Returns list of message alists, sorted by timestamp (oldest first).
 Messages with reactions will have a :reactions field."
-  (let* ((reactions (wasabi-chat--parse-reactions p-messages :contacts contacts))
+  (let* ((wasabi-chat--p-data-cache (make-hash-table :test 'eq))
+         (reactions (wasabi-chat--parse-reactions p-messages :contacts contacts))
          (parsed (delq nil
                        (mapcar (lambda (p-msg)
                                  (if-let ((change (wasabi-chat--stored-change p-msg)))
@@ -874,10 +912,7 @@ Messages with reactions will have a :reactions field."
     (wasabi--save-jid-aliases-soon)
     (wasabi-chat--save-changes)
     (wasabi-chat--attach-changes
-     (sort parsed
-           (lambda (a b)
-             (wasabi--timestamp-older-p (map-elt a :timestamp)
-                                        (map-elt b :timestamp)))))))
+     (sort parsed #'wasabi-chat--message-older-p))))
 
 ;;; Edits and deletions
 
@@ -970,11 +1005,7 @@ An alist of :target, the ID of the message it changes, :kind, either
   "Return how stored P-MESSAGE changes an earlier message, or nil.
 wuzapi stores a deletion as a row of its own, of type \"delete\", with
 the deleted message's ID as its text."
-  (let* ((data-json (map-elt p-message 'data_json))
-         (p-data (when (and (stringp data-json) (not (string-empty-p data-json)))
-                   (ignore-errors
-                     (json-parse-string data-json :object-type 'alist
-                                        :null-object nil :false-object nil)))))
+  (let ((p-data (wasabi-chat--p-data p-message)))
     (or (and p-data
              (wasabi-chat--change (map-elt p-data 'Message) (map-elt p-data 'Info)))
         (when (equal (map-elt p-message 'message_type) "delete")
@@ -1077,6 +1108,7 @@ to say whether it was read; given, it saves looking it up again."
   (wasabi-chat--render-message
    :sender-name (map-elt message :sender-name)
    :timestamp (map-elt message :timestamp)
+   :time (map-elt message :time)
    :content (map-elt message :content)
    :max-sender-width (map-elt wasabi-chat--chat :max-sender-width)
    :reactions (map-elt message :reactions)
@@ -2195,10 +2227,11 @@ something, like an image or a sticker, is left as it is."
         (setq start end)))
     text))
 
-(cl-defun wasabi-chat--render-message (&key sender-name timestamp content max-sender-width reactions message-id ((:quote quoted)) changes receipt)
+(cl-defun wasabi-chat--render-message (&key sender-name timestamp time content max-sender-width reactions message-id ((:quote quoted)) changes receipt)
   "Render a single internal message.
 SENDER-NAME is the display name of the sender.
 TIMESTAMP is the ISO8601 timestamp string.
+TIME, when given, is its already parsed value.
 CONTENT is the display content (already parsed, may include text properties).
 MAX-SENDER-WIDTH is used for padding alignment.
 REACTIONS is a list of reaction alists with :emoji and :sender keys.
@@ -2216,10 +2249,10 @@ RECEIPT, when given, is a line under it saying whether it was read."
                              'wasabi-message-id message-id))
          (sender-padding (make-string (max 0 (- (or max-sender-width 0)
                                                 (string-width sender))) ?\s))
-         (parsed-time (wasabi--parse-timestamp timestamp))
-         (time (when parsed-time
-                 (propertize (format-time-string "%H:%M" parsed-time)
-                             'face 'font-lock-comment-face))))
+         (parsed-time (or time (wasabi--parse-timestamp timestamp)))
+         (time-label (when parsed-time
+                       (propertize (format-time-string "%H:%M" parsed-time)
+                                   'face 'font-lock-comment-face))))
     ;;
     ;; Intended layout per message:
     ;;
@@ -2233,7 +2266,7 @@ RECEIPT, when given, is a line under it saying whether it was read."
     ;;       ❤️ George
     ;;       ❤️ Paul
     ;;
-    (concat sender-padding sender " " (or time "")
+    (concat sender-padding sender " " (or time-label "")
             "\n" (make-string col1-width ?\s) " "
             (when quoted
               (concat (wasabi-chat--render-quote quoted)
@@ -2359,7 +2392,7 @@ With SCHEDULE, arrange for the chunk after it too."
 
 (defun wasabi-chat--day (message)
   "Return the day MESSAGE was sent, as YYYY-MM-DD, or nil if unknown."
-  (when-let ((time (wasabi--parse-timestamp (map-elt message :timestamp))))
+  (when-let ((time (wasabi-chat--message-time message)))
     (format-time-string "%F" time)))
 
 (defun wasabi-chat--day-heading (message previous-day)
@@ -2367,7 +2400,7 @@ With SCHEDULE, arrange for the chunk after it too."
 There is one where a message starts a day other than PREVIOUS-DAY, the
 day of the dated message before it.  A message with no readable date
 gets none, and is taken to belong to the day it is shown in."
-  (when-let* ((time (wasabi--parse-timestamp (map-elt message :timestamp)))
+  (when-let* ((time (wasabi-chat--message-time message))
               ((not (equal (format-time-string "%F" time) previous-day))))
     (concat (propertize (concat "── " (wasabi--date-label time) " ──")
                         'face 'wasabi-chat-day-heading

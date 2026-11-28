@@ -205,6 +205,72 @@
   ;; One not known at all says what it is.
   (should (equal (wasabi-chat--parse-content '((somethingElse . t))) "[somethingElse]")))
 
+;;; Parsing stored history
+
+(defun wasabi-chat-test--stored-message (id timestamp text)
+  "A stored history row with ID, TIMESTAMP and TEXT."
+  `((message_id . ,id)
+    (chat_jid . "447123456789@s.whatsapp.net")
+    (sender_jid . "447123456789@s.whatsapp.net")
+    (message_type . "text")
+    (timestamp . ,timestamp)
+    (data_json . ,(json-encode
+                   `((Info . ((ID . ,id)
+                              (Chat . "447123456789@s.whatsapp.net")
+                              (Sender . "447123456789@s.whatsapp.net")
+                              (IsFromMe . :json-false)
+                              (Timestamp . ,timestamp)))
+                     (Message . ((conversation . ,text))))))))
+
+(ert-deftest wasabi-chat-test-parse-history-parses-each-row-once ()
+  (let* ((rows (list (wasabi-chat-test--stored-message
+                      "M1" "2026-11-01T12:00:00Z" "first")
+                     (wasabi-chat-test--stored-message
+                      "M2" "2026-11-01T12:02:00Z" "third")
+                     (wasabi-chat-test--stored-message
+                      "M3" "2026-11-01T12:01:00Z" "second")))
+         (json-calls 0)
+         (time-calls 0)
+         (wasabi-data-dir (make-temp-file "wasabi-parse-test" t))
+         (wasabi-chat--changes (make-hash-table :test 'equal))
+         (wasabi-send-read-receipts nil)
+         (parse-json (symbol-function 'json-parse-string)))
+    (unwind-protect
+        (cl-letf (((symbol-function 'wasabi--save-jid-aliases-soon) #'ignore)
+                  ((symbol-function 'json-parse-string)
+                   (lambda (&rest args)
+                     (setq json-calls (1+ json-calls))
+                     (apply parse-json args)))
+                  ((symbol-function 'wasabi--parse-timestamp)
+                   (lambda (timestamp)
+                     (setq time-calls (1+ time-calls))
+                     (parse-iso8601-time-string timestamp))))
+          (let ((messages (wasabi-chat--parse-messages
+                           rows
+                           :chat-jid "447123456789@s.whatsapp.net"
+                           :contact-name "John")))
+            ;; Each row's JSON and time are parsed once, however many
+            ;; helpers in the pass want them.
+            (should (= json-calls (length rows)))
+            (should (= time-calls (length rows)))
+            ;; Sorted by the stored timestamps, not the row order.
+            (should (equal (mapcar (lambda (message)
+                                     (map-elt message :message-id))
+                                   messages)
+                           '("M1" "M3" "M2")))
+            (should (equal (mapcar (lambda (message)
+                                     (map-elt message :content))
+                                   messages)
+                           '("first" "second" "third")))
+            (should (equal (mapcar (lambda (message)
+                                     (map-elt message :time))
+                                   messages)
+                           (mapcar #'parse-iso8601-time-string
+                                   '("2026-11-01T12:00:00Z"
+                                     "2026-11-01T12:01:00Z"
+                                     "2026-11-01T12:02:00Z"))))))
+      (delete-directory wasabi-data-dir t))))
+
 ;;; Image type detection
 
 (ert-deftest wasabi-chat-test-image-type-from-data ()
