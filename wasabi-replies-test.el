@@ -13,6 +13,7 @@
 
 (require 'ert)
 (require 'wasabi)
+(require 'wasabi-test-helpers)
 
 ;; Declared rather than required: read receipts may or may not be part
 ;; of the wasabi under test, and these tests are not about them.
@@ -21,12 +22,12 @@
 (defmacro wasabi-replies-test--isolated (&rest body)
   "Run BODY with no remembered JIDs or sent quotes, and a scratch data dir."
   (declare (indent 0))
-  `(let ((wasabi-data-dir (make-temp-file "wasabi-test" t))
-         (wasabi-send-read-receipts nil)
-         (wasabi-chat--sent-quotes nil)
-         (wasabi-chat--own-jids '())
-         (wasabi--own-jid nil))
-     ,@body))
+  `(wasabi-test--with-temp-data-dir
+     (let ((wasabi-send-read-receipts nil)
+           (wasabi-chat--sent-quotes nil)
+           (wasabi-chat--own-jids '())
+           (wasabi--own-jid nil))
+       ,@body)))
 
 (defun wasabi-replies-test--row (id text &rest info)
   "A stored history row with ID and TEXT; INFO is a plist of Info overrides.
@@ -84,6 +85,19 @@
                                            (quotedMessage . ((conversation . "lunch?")))))))))))
     (should (equal (map-elt quote-info :id) "ORIG1"))
     (should (equal (map-elt quote-info :participant) "447123456789@s.whatsapp.net"))
+    (should (equal (map-elt quote-info :text) "lunch?"))))
+
+(ert-deftest wasabi-replies-test-quote-from-wrapped-message ()
+  (let ((quote-info (wasabi-chat--quote
+                     '((ephemeralMessage
+                        . ((message
+                            . ((extendedTextMessage
+                                . ((text . "sure")
+                                   (contextInfo
+                                    . ((stanzaID . "ORIG3")
+                                       (participant . "1@lid")
+                                       (quotedMessage . ((conversation . "lunch?")))))))))))))))
+    (should (equal (map-elt quote-info :id) "ORIG3"))
     (should (equal (map-elt quote-info :text) "lunch?"))))
 
 (ert-deftest wasabi-replies-test-quote-from-media ()

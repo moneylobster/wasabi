@@ -14,6 +14,7 @@
 
 (require 'ert)
 (require 'wasabi)
+(require 'wasabi-test-helpers)
 
 ;;; Stickers
 
@@ -54,7 +55,7 @@
 (ert-deftest wasabi-chat-test-stickers-keep-their-own-metadata ()
   ;; Several stickers not fetched yet, parsed before any is drawn, as a
   ;; chat's history is: each must still say which sticker it is.
-  (let* ((wasabi-data-dir (make-temp-file "wasabi-test" t))
+  (let* ((wasabi-data-dir (wasabi-test--temp-dir))
          (first (wasabi-chat--parse-content
                  (wasabi-chat-test--sticker-message
                   '(fileSHA256 . "Zmlyc3Q=") '(URL . "https://first"))))
@@ -76,7 +77,7 @@
 (ert-deftest wasabi-chat-test-sticker-renders-as-text-until-fetched ()
   ;; Sticker messages carry no thumbnail, so one we have not fetched has
   ;; nothing to show yet.  It still has to render, and stay actionable.
-  (let* ((wasabi-data-dir (make-temp-file "wasabi-test" t))
+  (let* ((wasabi-data-dir (wasabi-test--temp-dir))
          (content (wasabi-chat--parse-content
                    (wasabi-chat-test--sticker-message))))
     (should (equal (substring-no-properties content) "[sticker]"))
@@ -84,7 +85,7 @@
     (should (get-text-property 0 'keymap content))))
 
 (ert-deftest wasabi-chat-test-sticker-renders-inline-once-cached ()
-  (let* ((wasabi-data-dir (make-temp-file "wasabi-test" t))
+  (let* ((wasabi-data-dir (wasabi-test--temp-dir))
          (cache-file (wasabi-chat--sticker-cache-file "c2hhMjU2Lw==" "image/png")))
     (make-directory (file-name-directory cache-file) t)
     (wasabi-chat-test--write-png cache-file)
@@ -110,7 +111,7 @@
       (insert (base64-decode-string wasabi-chat-test--png)))))
 
 (ert-deftest wasabi-chat-test-sticker-cache-file-naming ()
-  (let ((wasabi-data-dir (make-temp-file "wasabi-test" t)))
+  (let ((wasabi-data-dir (wasabi-test--temp-dir)))
     ;; Named by content hash, so the same sticker is fetched once no
     ;; matter how many chats it turns up in.
     (should (equal (file-name-nondirectory
@@ -140,7 +141,7 @@
                      "s2")))))
 
 (ert-deftest wasabi-chat-test-show-sticker-draws-every-copy ()
-  (let* ((wasabi-data-dir (make-temp-file "wasabi-test" t))
+  (let* ((wasabi-data-dir (wasabi-test--temp-dir))
          (cache-file (expand-file-name "s1.png" wasabi-data-dir)))
     (wasabi-chat-test--write-png cache-file)
     (with-temp-buffer
@@ -157,7 +158,7 @@
         (should-not (get-text-property (car (nth 2 regions)) 'display))))))
 
 (ert-deftest wasabi-chat-test-show-sticker-keeps-text-actionable ()
-  (let* ((wasabi-data-dir (make-temp-file "wasabi-test" t))
+  (let* ((wasabi-data-dir (wasabi-test--temp-dir))
          (cache-file (expand-file-name "s1.png" wasabi-data-dir)))
     (wasabi-chat-test--write-png cache-file)
     (with-temp-buffer
@@ -171,7 +172,7 @@
       (should (get-text-property (point-min) 'sticker-url)))))
 
 (ert-deftest wasabi-chat-test-save-media ()
-  (let* ((wasabi-data-dir (make-temp-file "wasabi-test" t))
+  (let* ((wasabi-data-dir (wasabi-test--temp-dir))
          (file-path (expand-file-name "media/out.png" wasabi-data-dir)))
     (should (wasabi-chat--save-media
              (concat "data:image/png;base64," wasabi-chat-test--png)
@@ -204,6 +205,27 @@
                  "[reaction]"))
   ;; One not known at all says what it is.
   (should (equal (wasabi-chat--parse-content '((somethingElse . t))) "[somethingElse]")))
+
+(ert-deftest wasabi-chat-test-bad-thumbnail-falls-back-to-text ()
+  ;; A corrupt thumbnail, or one that cannot be rendered without a
+  ;; display, must not stop the whole chat history from parsing.
+  (let ((content (wasabi-chat--parse-content
+                  '((imageMessage . ((JPEGThumbnail . "not base64!!")
+                                     (URL . "https://example.com/x")))))))
+    (should (equal (substring-no-properties content) "[image]"))
+    (should-not (get-text-property 0 'display content))))
+
+(ert-deftest wasabi-chat-test-wrapped-reaction-is-collected ()
+  (let* ((p-data '((Info (Sender . "1@s.whatsapp.net")
+                         (Timestamp . "2026-11-01T12:00:00Z"))
+                   (Message (ephemeralMessage
+                             (message
+                              (reactionMessage (key (ID . "M1")) (text . "x")))))))
+         (row (list (cons 'message_id "R1")
+                    (cons 'data_json (json-encode p-data))))
+         (reactions (wasabi-chat--parse-reactions (list row))))
+    (should (equal (map-elt reactions "M1")
+                   '(((:emoji . "x") (:sender . "1")))))))
 
 ;;; Parsing stored history
 
@@ -336,6 +358,65 @@
                   '((extendedTextMessage . ((text . "@5511999999999 hi"))))
                   nil)
                  "@5511999999999 hi")))
+
+;;; Incremental rendering
+
+(defun wasabi-chat-test--render-message (id content)
+  "A simple internal message with ID and CONTENT."
+  (list (cons :message-id id)
+        (cons :sender-name "A")
+        (cons :timestamp "2026-11-01T12:00:00Z")
+        (cons :content content)))
+
+(ert-deftest wasabi-chat-test-live-message-waits-for-pending-render ()
+  (let ((wasabi-chat-render-chunk-size 1)
+        (wasabi-send-read-receipts nil)
+        (buffer (generate-new-buffer "*wasabi-render-test*")))
+    (unwind-protect
+        (with-current-buffer buffer
+          (wasabi-chat-mode)
+          (setq wasabi-chat--chat
+                (wasabi-chat--make-chat :chat-jid "1@s.whatsapp.net"))
+          (cl-letf (((symbol-function 'wasabi-chat--load-stickers) #'ignore))
+            (wasabi-chat--refresh
+             (list (wasabi-chat-test--render-message "M1" "one")
+                   (wasabi-chat-test--render-message "M2" "two")))
+            (wasabi-chat--cancel-render-timer)
+            (let ((before (buffer-string)))
+              (wasabi-chat--append-message
+               (wasabi-chat-test--render-message "M3" "three"))
+              ;; The backlog is not flushed synchronously; the new message
+              ;; waits its turn behind the one still pending.
+              (should (equal before (buffer-string)))
+              (should (= (length wasabi-chat--render-pending) 2))
+              (wasabi-chat--render-step)
+              (wasabi-chat--render-step)
+              (should (string-match-p "three" (buffer-string))))))
+      (kill-buffer buffer))))
+
+(ert-deftest wasabi-chat-test-render-step-keeps-cursor-in-draft ()
+  (let ((wasabi-chat-render-chunk-size 1)
+        (wasabi-send-read-receipts nil)
+        (buffer (generate-new-buffer "*wasabi-render-test*")))
+    (unwind-protect
+        (with-current-buffer buffer
+          (wasabi-chat-mode)
+          (setq wasabi-chat--chat
+                (wasabi-chat--make-chat :chat-jid "1@s.whatsapp.net"))
+          (cl-letf (((symbol-function 'wasabi-chat--load-stickers) #'ignore))
+            (wasabi-chat--refresh
+             (list (wasabi-chat-test--render-message "M1" "one")
+                   (wasabi-chat-test--render-message "M2" "two")))
+            (wasabi-chat--cancel-render-timer)
+            (goto-char (point-max))
+            (insert "draft")
+            (goto-char (- (point-max) 3))
+            (let ((offset (- (point) wasabi-chat--input-start-marker)))
+              (wasabi-chat--render-step)
+              ;; Same place within the draft, not moved to its end.
+              (should (= (- (point) wasabi-chat--input-start-marker) offset))
+              (should (equal (wasabi-chat--get-prompt-input) "draft")))))
+      (kill-buffer buffer))))
 
 ;;; Image type detection
 

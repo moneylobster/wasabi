@@ -385,6 +385,27 @@ name the sender goes by in PushName."
                           learned)))
       learned)))
 
+(defun wasabi--write-data-file (file write)
+  "Write FILE atomically, calling WRITE in a temporary buffer.
+Return non-nil on success.  WRITE is called with the temporary
+buffer current, where it should insert the file's contents."
+  (condition-case err
+      (let* ((dir (file-name-directory file))
+             (_ (make-directory dir t))
+             (temp (make-temp-file (expand-file-name ".wasabi-" dir) nil ".tmp"))
+             (coding-system-for-write 'utf-8-emacs-unix))
+        (unwind-protect
+            (progn
+              (with-temp-file temp
+                (funcall write))
+              (rename-file temp file t)
+              t)
+          (when (file-exists-p temp)
+            (ignore-errors (delete-file temp)))))
+    (error
+     (wasabi--log "Couldn't write %s: %s" file (error-message-string err))
+     nil)))
+
 (defun wasabi--jid-aliases-file ()
   "Return the file caching what we have learned about who is who."
   (expand-file-name "jid-aliases.eld" (wasabi-data-dir)))
@@ -394,29 +415,30 @@ name the sender goes by in PushName."
 
 Callers save once per batch of learning rather than per pairing."
   (when wasabi--jid-aliases-dirty
-    (setq wasabi--jid-aliases-dirty nil)
-    (ignore-errors
-      (let ((groups '()))
-        (maphash (lambda (canonical members)
-                   (push (cons canonical members) groups))
-                 wasabi--jid-variants-table)
-        (let ((push-names '())
-              (chat-times '()))
-          (maphash (lambda (jid push-name)
-                     (push (cons jid push-name) push-names))
-                   wasabi--push-names-table)
-          (maphash (lambda (jid timestamp)
-                     (push (cons jid timestamp) chat-times))
-                   wasabi--chat-times-table)
-          (with-temp-file (wasabi--jid-aliases-file)
-            (let ((print-length nil)
-                  (print-level nil))
-              ;; Tagged, to tell it from the bare list of pairings
-              ;; written before anything else was cached alongside.
-              (prin1 (list :aliases groups
-                           :push-names push-names
-                           :chat-times chat-times)
-                     (current-buffer)))))))))
+    (let ((groups '()))
+      (maphash (lambda (canonical members)
+                 (push (cons canonical members) groups))
+               wasabi--jid-variants-table)
+      (let ((push-names '())
+            (chat-times '()))
+        (maphash (lambda (jid push-name)
+                   (push (cons jid push-name) push-names))
+                 wasabi--push-names-table)
+        (maphash (lambda (jid timestamp)
+                   (push (cons jid timestamp) chat-times))
+                 wasabi--chat-times-table)
+        (when (wasabi--write-data-file
+               (wasabi--jid-aliases-file)
+               (lambda ()
+                 (let ((print-length nil)
+                       (print-level nil))
+                   ;; Tagged, to tell it from the bare list of pairings
+                   ;; written before anything else was cached alongside.
+                   (prin1 (list :aliases groups
+                                :push-names push-names
+                                :chat-times chat-times)
+                          (current-buffer)))))
+          (setq wasabi--jid-aliases-dirty nil))))))
 
 (defun wasabi--save-jid-aliases-soon ()
   "Write learned JID aliases once the current burst is over.
@@ -453,6 +475,12 @@ cache, which is large once there are many chats."
           (puthash (car entry) (cdr entry) wasabi--push-names-table))
         (dolist (entry chat-times)
           (puthash (car entry) (cdr entry) wasabi--chat-times-table))))))
+
+(defun wasabi--flush-pending-data ()
+  "Write any pending aliases, changes, and receipts to disk."
+  (wasabi--save-jid-aliases)
+  (wasabi-chat--save-changes)
+  (wasabi-chat--save-receipts))
 
 (defcustom wasabi-message-history-limit 5000
   "How many messages wuzapi keeps per chat.
@@ -751,12 +779,16 @@ For silent progression, set :silent-refresh in state before calling."
   (cond
    ;; Step 1: Create client
    ((not (map-elt (wasabi--state) :client))
-    (map-put! (wasabi--state)
-              :client (acp-make-client :command (car wasabi-wuzapi-command)
-                                       :command-params (cdr wasabi-wuzapi-command)
-                                       :environment-variables (list (concat "WUZAPI_ADMIN_TOKEN=" wasabi--admin-token)
-                                                                    (concat "TZ=" (wasabi--timezone)))
-                                       :context-buffer wasabi-buffer))
+    (let ((tz (wasabi--timezone)))
+      (map-put! (wasabi--state)
+                :client (acp-make-client :command (car wasabi-wuzapi-command)
+                                         :command-params (cdr wasabi-wuzapi-command)
+                                         :environment-variables
+                                         (append (list (concat "WUZAPI_ADMIN_TOKEN="
+                                                               wasabi--admin-token))
+                                                 (when tz
+                                                   (list (concat "TZ=" tz))))
+                                         :context-buffer wasabi-buffer)))
     (wasabi--load-jid-aliases)
     (wasabi--initialize-subscriptions)
     (wasabi--initialize :wasabi-buffer wasabi-buffer
@@ -864,10 +896,16 @@ For silent progression, set :silent-refresh in state before calling."
                       :on-failure (lambda (error)
                                     (if (and (map-elt error 'message)
                                              (string-match-p "already connected" (map-elt error 'message)))
-                                        (wasabi--log "Already connected (ignored)")
+                                        (progn
+                                          ;; Already connected means the session is
+                                          ;; up, even if no Connected notification
+                                          ;; will arrive to say so.
+                                          (wasabi--log "Already connected; resuming")
+                                          (wasabi--resume-after-reconnect))
                                       (wasabi--log "Connect failed: %s" (map-elt error 'message))
-                                      (wasabi--set-status :type 'error
-                                                          :message (wasabi--refresh-error :message "Failed to connect"))))))
+                                      (wasabi--set-status
+                                       :type 'error
+                                       :message (wasabi--refresh-error :message "Failed to connect"))))))
    ;; Step 6: Fetch contacts
    ((eq (map-nested-elt (wasabi--state) '(:status :type))
         'fetch-contacts)
@@ -880,11 +918,17 @@ For silent progression, set :silent-refresh in state before calling."
                                         :status-type 'fetch-groups
                                         :status-message
                                         (wasabi--make-loading-message)))
-     :on-failure (lambda (_error)
-                   (wasabi--set-status
-                    :type 'error
-                    :message (wasabi--refresh-error
-                              :message "Failed to fetch contacts")))))
+     :on-failure (lambda (error)
+                   (wasabi--log "Failed to fetch contacts: %s"
+                                (or (map-elt error 'message) "unknown"))
+                   (if (map-elt (wasabi--state) :silent-refresh)
+                       ;; A background refresh must not replace the chat
+                       ;; list with an error; finish it and try again later.
+                       (wasabi--set-status :type 'ready :message nil :silent t)
+                     (wasabi--set-status
+                      :type 'error
+                      :message (wasabi--refresh-error
+                                :message "Failed to fetch contacts"))))))
    ;; Step 7: Fetch groups
    ((eq (map-nested-elt (wasabi--state) '(:status :type))
         'fetch-groups)
@@ -909,9 +953,14 @@ For silent progression, set :silent-refresh in state before calling."
                                                           :status-type 'fetch-chats
                                                           :status-message (wasabi--make-loading-message))))
                       :on-failure (lambda (error)
-                                    (wasabi--log "Failed to fetch groups: %s" (map-elt error 'message))
-                                    (wasabi--set-status :type 'error
-                                                        :message (wasabi--refresh-error :message "Failed to fetch groups")))))
+                                    (wasabi--log "Failed to fetch groups: %s"
+                                                 (or (map-elt error 'message) "unknown"))
+                                    (if (map-elt (wasabi--state) :silent-refresh)
+                                        (wasabi--set-status :type 'ready :message nil :silent t)
+                                      (wasabi--set-status
+                                       :type 'error
+                                       :message (wasabi--refresh-error
+                                                 :message "Failed to fetch groups"))))))
 
    ;; Step 8: Fetch chat index
    ((eq (map-nested-elt (wasabi--state) '(:status :type))
@@ -1774,13 +1823,18 @@ Optional SILENT suppresses visual messaging during status change."
     (wasabi--refresh))))
 
 (defun wasabi--timezone ()
-  "Return the current time zone."
+  "Return the current time zone name, or nil when it cannot be found."
   (or
-   ;; macOS: Try /etc/localtime symlink
-   (let ((target (ignore-errors (file-truename "/etc/localtime"))))
-     (when (and target
-                (string-match "\\(\\([A-Za-z_]+\\)/\\([A-Za-z_+-]+\\)\\)$" target))
-       (match-string 1 target)))
+   ;; Unix: /etc/localtime usually points into the zoneinfo tree.
+   (let ((target (and (file-exists-p "/etc/localtime")
+                      (ignore-errors (file-truename "/etc/localtime")))))
+     (when (and target (not (equal target "/etc/localtime")))
+       (or (and (string-match "/zoneinfo/\\(.+\\)\\'" target)
+                (match-string 1 target))
+           (and (string-match
+                 "\\([A-Za-z_][A-Za-z0-9_+-]*\\(?:/[A-Za-z0-9_+-]+\\)+\\)\\'"
+                 target)
+                (match-string 1 target)))))
    ;; macOS: systemsetup command
    (let ((tz (string-trim
               (ignore-errors
@@ -1795,11 +1849,11 @@ Optional SILENT suppresses visual messaging during status change."
                     (string-trim (buffer-string))))))
      (when (and tz (string-match "/" tz))
        tz))
-   ;; Fallback: TZ env variable
+   ;; Fallback: TZ env variable.  Unlike the Unix probes this may be
+   ;; UTC or another zone name without a slash.
    (let ((tz (getenv "TZ")))
-     (when (and tz (string-match "/" tz))
-       tz))
-   (error "Couldn't determine timezone")))
+     (when (and (stringp tz) (not (string-empty-p (string-trim tz))))
+       (string-trim tz)))))
 
 (defun wasabi--make-action-keymap (action)
   "Create keymap with ACTION."
@@ -1923,6 +1977,9 @@ FACE when non-nil applies the specified face to the text."
       (unless (derived-mode-p 'wasabi-mode)
         (wasabi-mode))
       (add-hook 'kill-buffer-hook #'wasabi--clean-up nil t)
+      ;; Only a real session flushes on exit; loading the library (as
+      ;; tests do) must never write to the user's data directory.
+      (add-hook 'kill-emacs-hook #'wasabi--flush-pending-data)
       (add-hook 'window-size-change-functions
                 (lambda (_frame)
                   (with-current-buffer wasabi-buffer
@@ -1951,8 +2008,9 @@ Error if not found."
     (user-error "Not in a chats buffer"))
   (wasabi--log "Refresh requested, resetting state and restarting...")
   (let ((wasabi-buffer (current-buffer)))
-    (when (map-elt (wasabi--state) :client)
-      (acp-shutdown :client (map-elt (wasabi--state) :client)))
+    (wasabi--cancel-timers)
+    (wasabi--save-jid-aliases)
+    (wasabi--shutdown-client (map-elt (wasabi--state) :client) t)
     (setq wasabi--state nil)
     (wasabi--log "==== new session ====")
     (wasabi--initialize :wasabi-buffer wasabi-buffer)))
@@ -1973,13 +2031,17 @@ Error if not found."
                               (map-elt chat :alt-jids))))
               chats-index)))
 
+(defun wasabi--contact-entry-named-p (entry)
+  "Return non-nil when ENTRY has a name rather than its raw JID."
+  (not (equal (map-elt entry :display-name) (map-elt entry :jid))))
+
 (defun wasabi--dedupe-contact-entries (entries chats-index)
   "Drop ENTRIES addressing a peer already covered by an earlier entry.
 
 The contact list can hold the same person under both a LID and a phone
 number JID.  Offering both means picking one starts a second chat
-alongside the existing one, so keep a single entry and prefer the JID
-CHATS-INDEX already uses."
+alongside the existing one, so keep a single entry, prefer a real name
+over a raw JID, and prefer the JID CHATS-INDEX already uses."
   (let ((seen (make-hash-table :test 'equal))
         (kept '()))
     (dolist (entry entries)
@@ -1990,9 +2052,16 @@ CHATS-INDEX already uses."
          ((null existing)
           (puthash canonical entry seen)
           (push entry kept))
-         ((and (wasabi--chat-index-jid-p jid chats-index)
-               (not (wasabi--chat-index-jid-p (map-elt existing :jid) chats-index)))
-          (map-put! existing :jid jid)))))
+         (t
+          ;; The kept entry may have been the unnamed phone number.  Give
+          ;; it the name from whichever duplicate carries one.
+          (when (and (not (wasabi--contact-entry-named-p existing))
+                     (wasabi--contact-entry-named-p entry))
+            (map-put! existing :display-name (map-elt entry :display-name)))
+          (when (and (wasabi--chat-index-jid-p jid chats-index)
+                     (not (wasabi--chat-index-jid-p (map-elt existing :jid)
+                                                    chats-index)))
+            (map-put! existing :jid jid))))))
     (nreverse kept)))
 
 (defun wasabi--disambiguate-entries (entries)
@@ -2054,18 +2123,20 @@ With prefix argument NEW-NUMBER, prompt for a phone number."
                       (map-elt (wasabi--state) :groups)))
              (all-entries
               (wasabi--disambiguate-entries
-               (wasabi--dedupe-contact-entries
-                (sort
-                 (seq-filter
-                  (lambda (entry)
-                    ;; Filter out groups and numbers we couldn't name: their
-                    ;; display name is the raw JID, no use to pick from.
-                    (not (and (equal (map-elt entry :display-name) (map-elt entry :jid))
-                              (or (string-suffix-p "@lid" (map-elt entry :jid))
-                                  (string-suffix-p "@g.us" (map-elt entry :jid))))))
-                  (append contact-entries group-entries))
-                 (lambda (a b) (string< (map-elt a :display-name) (map-elt b :display-name))))
-                (map-elt (wasabi--state) :chats-index))))
+               (sort
+                (seq-filter
+                 (lambda (entry)
+                   ;; Filter out groups and numbers we couldn't name: their
+                   ;; display name is the raw JID, no use to pick from.
+                   (not (and (equal (map-elt entry :display-name) (map-elt entry :jid))
+                             (or (string-suffix-p "@lid" (map-elt entry :jid))
+                                 (string-suffix-p "@g.us" (map-elt entry :jid))))))
+                 ;; Deduplicate before sorting so a raw number cannot push a
+                 ;; named duplicate out of the picker.
+                 (wasabi--dedupe-contact-entries
+                  (append contact-entries group-entries)
+                  (map-elt (wasabi--state) :chats-index)))
+                (lambda (a b) (string< (map-elt a :display-name) (map-elt b :display-name))))))
              (max-width (if all-entries
                             (apply #'max (mapcar (lambda (entry)
                                                    (string-width (map-elt entry :display-name)))
@@ -2380,13 +2451,8 @@ periodically instead of waiting for a lull."
     (error "No wasabi-mode state available"))
   wasabi--state)
 
-(defun wasabi--clean-up ()
-  "Clean up resources.
-
-For example, shut down wuzapi process."
-  (unless (derived-mode-p 'wasabi-mode)
-    (error "Not in a chats buffer"))
-  ;; Nothing deferred should outlive the buffer.
+(defun wasabi--cancel-timers ()
+  "Cancel wasabi timers, including the current session's sync timer."
   (dolist (timer '(wasabi--refresh-timer
                    wasabi--index-refresh-timer
                    wasabi--aliases-save-timer))
@@ -2394,9 +2460,33 @@ For example, shut down wuzapi process."
       (when (timerp (symbol-value timer))
         (cancel-timer (symbol-value timer)))
       (set timer nil)))
-  (wasabi--save-jid-aliases)
-  (when (map-elt (wasabi--state) :client)
-    (acp-shutdown :client (map-elt (wasabi--state) :client))))
+  (when wasabi--state
+    (when-let ((timer (map-elt wasabi--state :sync-timer)))
+      (cancel-timer timer)
+      (map-put! wasabi--state :sync-timer nil))))
+
+(defun wasabi--shutdown-client (&optional client wait)
+  "Shut down CLIENT, optionally WAIT for its process to exit."
+  (when client
+    (let ((process (map-elt client :process)))
+      (acp-shutdown :client client)
+      (when (and wait process)
+        (let ((deadline (+ (float-time) 5.5)))
+          (while (and (process-live-p process)
+                      (< (float-time) deadline))
+            (accept-process-output process 0.05)))))))
+
+(defun wasabi--clean-up ()
+  "Clean up resources.
+
+For example, shut down wuzapi process."
+  (unless (derived-mode-p 'wasabi-mode)
+    (error "Not in a chats buffer"))
+  ;; Nothing deferred should outlive the buffer.
+  (wasabi--cancel-timers)
+  (wasabi--flush-pending-data)
+  (when-let ((client (and wasabi--state (map-elt wasabi--state :client))))
+    (wasabi--shutdown-client client t)))
 
 ;; Protocol parsing functions
 

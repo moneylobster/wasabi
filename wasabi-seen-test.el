@@ -14,17 +14,18 @@
 
 (require 'ert)
 (require 'wasabi)
+(require 'wasabi-test-helpers)
 
 (defmacro wasabi-seen-test--fresh (&rest body)
   "Run BODY with no receipts recorded, and none on disk."
   (declare (indent 0))
-  `(let ((wasabi-chat--receipts (make-hash-table :test 'equal))
-         (wasabi-chat--receipts-dirty nil)
-         (wasabi-chat--receipts-save-timer nil)
-         (wasabi-show-read-receipts t)
-         (wasabi-data-dir (make-temp-file "wasabi-test" t)))
-     (cl-letf (((symbol-function 'run-with-idle-timer) (lambda (&rest _) 'timer)))
-       ,@body)))
+  `(wasabi-test--with-temp-data-dir
+     (let ((wasabi-chat--receipts (make-hash-table :test 'equal))
+           (wasabi-chat--receipts-dirty nil)
+           (wasabi-chat--receipts-save-timer nil)
+           (wasabi-show-read-receipts t))
+       (cl-letf (((symbol-function 'run-with-idle-timer) (lambda (&rest _) 'timer)))
+         ,@body))))
 
 (defun wasabi-seen-test--event (state &rest fields)
   "A receipt notification's STATE and event, with FIELDS overriding it."
@@ -204,6 +205,14 @@
       (should (wasabi-seen-test--lines)))))
 
 ;;; Keeping them
+
+(ert-deftest wasabi-seen-test-failed-save-keeps-dirty ()
+  (wasabi-seen-test--fresh
+    (wasabi-seen-test--record "Read" 'MessageIDs ["A"])
+    (should wasabi-chat--receipts-dirty)
+    (cl-letf (((symbol-function 'wasabi--write-data-file) (lambda (&rest _) nil)))
+      (wasabi-chat--save-receipts))
+    (should wasabi-chat--receipts-dirty)))
 
 (ert-deftest wasabi-seen-test-saved-most-recent-first ()
   (wasabi-seen-test--fresh

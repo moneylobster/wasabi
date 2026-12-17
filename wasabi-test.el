@@ -11,6 +11,7 @@
 
 (require 'ert)
 (require 'wasabi)
+(require 'wasabi-test-helpers)
 
 (defmacro wasabi-test--with-clean-jids (&rest body)
   "Run BODY with an empty, throwaway JID alias store."
@@ -18,9 +19,9 @@
   `(let ((wasabi--jid-canonical-table (make-hash-table :test 'equal))
          (wasabi--jid-variants-table (make-hash-table :test 'equal))
          (wasabi--push-names-table (make-hash-table :test 'equal))
-         (wasabi--chat-times-table (make-hash-table :test 'equal))
-         (wasabi-data-dir (make-temp-file "wasabi-test" t)))
-     ,@body))
+         (wasabi--chat-times-table (make-hash-table :test 'equal)))
+     (wasabi-test--with-temp-data-dir
+       ,@body)))
 
 ;;; JID normalization
 
@@ -257,6 +258,20 @@
     (let ((entries (list (list (cons :display-name "John") (cons :jid "1@lid"))
                          (list (cons :display-name "Jane") (cons :jid "2@lid")))))
       (should (equal (length (wasabi--dedupe-contact-entries entries nil)) 2)))))
+
+(ert-deftest wasabi-test-dedupe-contact-entries-keeps-real-name ()
+  (wasabi-test--with-clean-jids
+    (wasabi--learn-jid-alias "99988877@lid" "447123456789@s.whatsapp.net")
+    (let* ((entries (list (list (cons :display-name "447123456789@s.whatsapp.net")
+                                (cons :jid "447123456789@s.whatsapp.net")
+                                (cons :is-group nil))
+                          (list (cons :display-name "John Smith")
+                                (cons :jid "99988877@lid")
+                                (cons :is-group nil))))
+           (deduped (wasabi--dedupe-contact-entries entries nil)))
+      (should (equal (length deduped) 1))
+      ;; An unnamed phone entry must not shadow the contact's real name.
+      (should (equal (map-elt (car deduped) :display-name) "John Smith")))))
 
 (ert-deftest wasabi-test-disambiguate-entries ()
   (let ((entries (list (list (cons :display-name "John Smith")
@@ -852,6 +867,19 @@
   ;; Asking for neither says nothing.
   (should-error (wasabi--make-session-history-set-request :token "tok"))
   (should-error (wasabi--make-session-history-set-request :history 100)))
+
+(ert-deftest wasabi-test-timezone-falls-back-to-tz-and-can-give-up ()
+  (cl-letf (((symbol-function 'file-exists-p) (lambda (_path) nil))
+            ((symbol-function 'shell-command-to-string) (lambda (&rest _) ""))
+            ((symbol-function 'getenv)
+             (lambda (name) (and (equal name "TZ") "UTC"))))
+    (should (equal (wasabi--timezone) "UTC")))
+  (cl-letf (((symbol-function 'file-exists-p) (lambda (_path) nil))
+            ((symbol-function 'shell-command-to-string) (lambda (&rest _) ""))
+            ((symbol-function 'getenv) (lambda (_name) nil)))
+    ;; No Unix zone files and no TZ: let the backend use its own zone
+    ;; rather than failing startup or passing "etc/localtime".
+    (should-not (wasabi--timezone))))
 
 (ert-deftest wasabi-test-new-account-keeps-more-than-a-hundred ()
   ;; wuzapi trims a chat to this many rows on every message, by the

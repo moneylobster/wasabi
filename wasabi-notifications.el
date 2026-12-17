@@ -37,6 +37,9 @@
 (require 'wasabi-chat)
 (require 'wasabi-icon)
 
+(declare-function notifications-notify "notifications" (&rest args))
+(declare-function knockknock-notify "knockknock" (&rest args))
+
 (defcustom wasabi-message-notification-function 'notifications
   "Function or symbol to handle message notifications.
 

@@ -13,6 +13,7 @@
 
 (require 'ert)
 (require 'wasabi)
+(require 'wasabi-test-helpers)
 
 (defconst wasabi-send-image-test--png
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
@@ -20,7 +21,7 @@
 
 (defun wasabi-send-image-test--write (name)
   "Write the test PNG to a temporary file called NAME, returning its path."
-  (let ((file (expand-file-name name (make-temp-file "wasabi-test" t))))
+  (let ((file (expand-file-name name (wasabi-test--temp-dir))))
     (let ((coding-system-for-write 'binary))
       (with-temp-file file
         (set-buffer-multibyte nil)
@@ -79,7 +80,7 @@
                 :type 'user-error))
 
 (ert-deftest wasabi-send-image-test-picker-filter ()
-  (let ((dir (make-temp-file "wasabi-test" t)))
+  (let ((dir (wasabi-test--temp-dir)))
     ;; Directories stay browsable.
     (should (wasabi-chat--sendable-image-p dir))
     (should (wasabi-chat--sendable-image-p "photo.png"))
@@ -130,7 +131,7 @@
               #'wasabi-chat-attach)))
 
 (ert-deftest wasabi-send-image-test-keeps-a-copy ()
-  (let* ((wasabi-data-dir (make-temp-file "wasabi-test" t))
+  (let* ((wasabi-data-dir (wasabi-test--temp-dir))
          (file (wasabi-send-image-test--write "Holiday Photo.PNG"))
          (copy (wasabi-chat--keep-sent-image file "3EB0ABC/123+")))
     (should (file-exists-p copy))
@@ -157,7 +158,7 @@
 (ert-deftest wasabi-send-image-test-reloaded-from-history ()
   ;; What wuzapi stores for an image sent from here: the caption, if
   ;; any, and no data_json at all.
-  (let* ((wasabi-data-dir (make-temp-file "wasabi-test" t))
+  (let* ((wasabi-data-dir (wasabi-test--temp-dir))
          (row '((message_id . "SENT1")
                 (message_type . "image")
                 (sender_jid . "me")
@@ -189,7 +190,7 @@
                  "[message]")))
 
 (ert-deftest wasabi-send-image-test-send-keeps-the-copy ()
-  (let* ((wasabi-data-dir (make-temp-file "wasabi-test" t))
+  (let* ((wasabi-data-dir (wasabi-test--temp-dir))
          (wasabi-buffer (get-buffer-create "*Wasabi*"))
          (chat-buffer (generate-new-buffer "*wasabi-send-image-test*"))
          (file (wasabi-send-image-test--write "photo.png"))
@@ -235,7 +236,9 @@
 (ert-deftest wasabi-send-image-test-png-check ()
   (should (wasabi-chat--png-file-p (wasabi-send-image-test--write "a.png")))
   (let ((not-png (make-temp-file "wasabi-test" nil ".png" "just text")))
-    (should-not (wasabi-chat--png-file-p not-png)))
+    (unwind-protect
+        (should-not (wasabi-chat--png-file-p not-png))
+      (ignore-errors (delete-file not-png))))
   (should-not (wasabi-chat--png-file-p "/no/such/file.png")))
 
 (ert-deftest wasabi-send-image-test-clipboard-through-emacs ()
@@ -392,7 +395,7 @@
         (should (file-exists-p file))))))
 
 (ert-deftest wasabi-send-image-test-temporary-file-goes-after-sending ()
-  (let* ((wasabi-data-dir (make-temp-file "wasabi-test" t))
+  (let* ((wasabi-data-dir (wasabi-test--temp-dir))
          (file (wasabi-send-image-test--write "clip.png"))
          (appended nil))
     (wasabi-send-image-test--in-chat
@@ -496,22 +499,24 @@
         (file (wasabi-send-image-test--write "in.png"))
         (jpeg (make-temp-file "wasabi-test" nil ".jpg"))
         (calls '()))
-    (cl-letf (((symbol-function 'executable-find)
-               (lambda (name) (and (equal name "magick") "/usr/bin/magick")))
-              ((symbol-function 'call-process)
-               (lambda (_program _infile _destination _display &rest args)
-                 (push args calls)
-                 ;; Too large at the first step, small enough at the second.
-                 (with-temp-file (car (last args))
-                   (insert (make-string (if (cdr calls) 10
-                                          (1+ wasabi-chat--max-image-bytes))
-                                        ?x)))
-                 0)))
-      (should (wasabi-chat--shrink-image file jpeg))
-      (should (equal (length calls) 2))
-      ;; Only ever shrunk, never enlarged, and flattened onto white.
-      (should (member "1600x1600>" (car (last calls))))
-      (should (member "-flatten" (car calls))))))
+    (unwind-protect
+        (cl-letf (((symbol-function 'executable-find)
+                   (lambda (name) (and (equal name "magick") "/usr/bin/magick")))
+                  ((symbol-function 'call-process)
+                   (lambda (_program _infile _destination _display &rest args)
+                     (push args calls)
+                     ;; Too large at the first step, small enough at the second.
+                     (with-temp-file (car (last args))
+                       (insert (make-string (if (cdr calls) 10
+                                              (1+ wasabi-chat--max-image-bytes))
+                                            ?x)))
+                     0)))
+          (should (wasabi-chat--shrink-image file jpeg))
+          (should (equal (length calls) 2))
+          ;; Only ever shrunk, never enlarged, and flattened onto white.
+          (should (member "1600x1600>" (car (last calls))))
+          (should (member "-flatten" (car calls))))
+      (ignore-errors (delete-file jpeg)))))
 
 (ert-deftest wasabi-send-image-test-not-convert-on-windows ()
   ;; convert.exe on Windows is a disk utility, not ImageMagick.
@@ -525,7 +530,7 @@
       (should-not (equal ran "convert")))))
 
 (ert-deftest wasabi-send-image-test-shrunk-copy-cleaned-up-after-sending ()
-  (let* ((wasabi-data-dir (make-temp-file "wasabi-test" t))
+  (let* ((wasabi-data-dir (wasabi-test--temp-dir))
          (original (wasabi-send-image-test--write "clip.png"))
          (shrunk (wasabi-send-image-test--write "shrunk.jpg"))
          (sent-image nil))
@@ -548,7 +553,7 @@
 
 (ert-deftest wasabi-send-image-test-picked-file-survives-shrinking ()
   ;; A file picked to send is the user's own: only the copy goes.
-  (let* ((wasabi-data-dir (make-temp-file "wasabi-test" t))
+  (let* ((wasabi-data-dir (wasabi-test--temp-dir))
          (original (wasabi-send-image-test--write "holiday.png"))
          (shrunk (wasabi-send-image-test--write "shrunk.jpg")))
     (wasabi-send-image-test--in-chat

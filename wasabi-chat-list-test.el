@@ -11,6 +11,7 @@
 
 (require 'ert)
 (require 'wasabi)
+(require 'wasabi-test-helpers)
 
 (defun wasabi-chat-list-test--labels (&rest times)
   "The date labels chats dated TIMES are grouped under, in order."
@@ -99,7 +100,7 @@
         (wasabi--jid-variants-table (make-hash-table :test 'equal))
         (wasabi--push-names-table (make-hash-table :test 'equal))
         (wasabi--chat-times-table (make-hash-table :test 'equal))
-        (wasabi-data-dir (make-temp-file "wasabi-test" t))
+        (wasabi-data-dir (wasabi-test--temp-dir))
         (buffer (get-buffer-create "*Wasabi*"))
         (reparsed 0)
         (refetched 0))

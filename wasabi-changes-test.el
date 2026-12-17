@@ -11,6 +11,7 @@
 
 (require 'ert)
 (require 'wasabi)
+(require 'wasabi-test-helpers)
 
 ;; Declared rather than required: read receipts may or may not be part
 ;; of the wasabi under test, and these tests are not about them.
@@ -19,11 +20,11 @@
 (defmacro wasabi-changes-test--isolated (&rest body)
   "Run BODY with no recorded changes, and a scratch data dir."
   (declare (indent 0))
-  `(let ((wasabi-data-dir (make-temp-file "wasabi-test" t))
-         (wasabi-chat--changes nil)
-         (wasabi-chat--changes-dirty nil)
-         (wasabi-send-read-receipts nil))
-     ,@body))
+  `(wasabi-test--with-temp-data-dir
+     (let ((wasabi-chat--changes nil)
+           (wasabi-chat--changes-dirty nil)
+           (wasabi-send-read-receipts nil))
+       ,@body)))
 
 (defun wasabi-changes-test--row (id message &optional time)
   "A stored history row with ID carrying protocol MESSAGE, sent at TIME."
@@ -95,6 +96,16 @@
                                   . ((extendedTextMessage . ((text . "longer")))))))) nil)
                           :text)
                  "longer")))
+
+(ert-deftest wasabi-changes-test-wrapped-deletion-and-edit ()
+  (let ((wrapped-revoke
+         `((ephemeralMessage
+            . ((message . ,(wasabi-changes-test--revoke "ORIG1"))))))
+        (wrapped-edit
+         `((ephemeralMessage
+            . ((message . ,(wasabi-changes-test--edit "ORIG1" "fixed")))))))
+    (should (eq (map-elt (wasabi-chat--change wrapped-revoke nil) :kind) 'deleted))
+    (should (equal (map-elt (wasabi-chat--change wrapped-edit nil) :text) "fixed"))))
 
 (ert-deftest wasabi-changes-test-not-a-change ()
   (should-not (wasabi-chat--change '((conversation . "hi")) nil))
@@ -212,6 +223,15 @@
       (wasabi-chat--apply-change "ORIG2")
       (should (string-match-p "second\n *(EDITED [0-9]+:[0-9]+: 2nd)\n\n> half a repl\\'"
                               (buffer-string))))))
+
+(ert-deftest wasabi-changes-test-failed-save-keeps-dirty ()
+  (wasabi-changes-test--isolated
+    (wasabi-chat--record-change '((:target . "ORIG1") (:kind . deleted) (:time . "t")))
+    (should wasabi-chat--changes-dirty)
+    (cl-letf (((symbol-function 'wasabi--write-data-file) (lambda (&rest _) nil)))
+      (wasabi-chat--save-changes))
+    ;; A failed write must not mark the in-memory change as saved.
+    (should wasabi-chat--changes-dirty)))
 
 (ert-deftest wasabi-changes-test-change-to-something-not-loaded ()
   (wasabi-changes-test--isolated

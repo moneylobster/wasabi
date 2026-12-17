@@ -43,7 +43,9 @@
 (declare-function wasabi--face-height-pixels "wasabi")
 (declare-function wasabi--header-graphical-p "wasabi")
 (declare-function wasabi--log "wasabi")
+(declare-function wasabi--write-data-file "wasabi")
 (declare-function wasabi--send-chat-history-request "wasabi")
+(defvar wasabi-video-player-function)
 (declare-function wasabi--send-chat-send-text-request "wasabi")
 (declare-function wasabi--send-chat-send-image-request "wasabi")
 (declare-function wasabi--send-chat-markread-request "wasabi")
@@ -101,6 +103,9 @@ Keys:
 
 (defvar-local wasabi-chat--render-timer nil
   "Timer drawing the rest of this buffer's messages, if any.")
+
+(defvar-local wasabi-chat--render-recenter nil
+  "Non-nil when the next completed pending render should recenter.")
 
 (defun wasabi-chat--update-chat (key value)
   "Update KEY in wasabi-chat--chat with VALUE, preserving other keys."
@@ -182,7 +187,8 @@ That is its first key that is not bookkeeping riding along with it."
 Bookkeeping, like a change of disappearing-message timer or a group's
 encryption keys going round.  Edits and deletions are taken out before
 this is asked."
-  (memq (wasabi-chat--message-type p-message) '(nil protocolMessage)))
+  (memq (wasabi-chat--message-type (wasabi-chat--unwrap p-message))
+        '(nil protocolMessage)))
 
 (defvar wasabi-chat--p-data-cache nil
   "When non-nil, a hash table of protocol messages to parsed data_json.
@@ -280,6 +286,25 @@ A type not known here at all is named, so it can be told apart."
       ((or 'nil 'conversation 'extendedTextMessage) "[message]")
       (_ (format "[%s]" type)))))
 
+(defun wasabi-chat--thumbnail-display (label thumbnail &rest args)
+  "Return LABEL with THUMBNAIL drawn, or LABEL alone if it cannot be.
+ARGS are passed to `wasabi-chat--create-rounded-image'."
+  (condition-case err
+      (propertize label 'display
+                  (apply #'wasabi-chat--create-rounded-image
+                         :image-data (base64-decode-string thumbnail)
+                         :image-type 'jpeg
+                         :max-width 50
+                         :max-height 50
+                         :corner-radius 6
+                         :padding-top 5
+                         :padding-bottom 5
+                         args))
+    (error
+     (wasabi--log "Couldn't render %s thumbnail: %s"
+                  (downcase label) (error-message-string err))
+     (copy-sequence label))))
+
 (defun wasabi-chat--parse-content (p-message)
   "Parse displayable content from protocol P-MESSAGE structure.
 Returns string like \"Hello\" or \"[image]\"."
@@ -293,15 +318,7 @@ Returns string like \"Hello\" or \"[image]\"."
     (wasabi--log "Image message arrived")
     (let* ((thumbnail (map-nested-elt p-message '(imageMessage JPEGThumbnail)))
            (image-text (if thumbnail
-                           (propertize "[image]" 'display
-                                       (wasabi-chat--create-rounded-image
-                                        :image-data (base64-decode-string thumbnail)
-                                        :image-type 'jpeg
-                                        :max-width 50
-                                        :max-height 50
-                                        :corner-radius 6
-                                        :padding-top 5
-                                        :padding-bottom 5))
+                           (wasabi-chat--thumbnail-display "[image]" thumbnail)
                          (copy-sequence "[image]"))))
       ;; Store metadata as text properties
       (add-text-properties 0 (length image-text)
@@ -329,16 +346,8 @@ Returns string like \"Hello\" or \"[image]\"."
     (wasabi--log "Video message arrived")
     (let* ((thumbnail (map-nested-elt p-message '(videoMessage JPEGThumbnail)))
            (video-text (if thumbnail
-                           (propertize "[video]" 'display
-                                       (wasabi-chat--create-rounded-image
-                                        :image-data (base64-decode-string thumbnail)
-                                        :image-type 'jpeg
-                                        :max-width 50
-                                        :max-height 50
-                                        :corner-radius 6
-                                        :padding-top 5
-                                        :padding-bottom 5
-                                        :is-video t))
+                           (wasabi-chat--thumbnail-display
+                            "[video]" thumbnail :is-video t)
                          (copy-sequence "[video]"))))
       ;; Store metadata as text properties
       (add-text-properties 0 (length video-text)
@@ -479,8 +488,9 @@ REACTIONS is a hash table of message-id -> list of reactions."
           (wasabi--learn-from-message-info (map-elt p-data 'Info))
           ;; Skip reaction messages - they're already in reactions - and
           ;; bookkeeping that is no message at all.
-          (unless (or (map-nested-elt p-data '(Message reactionMessage))
-                      (wasabi-chat--silent-p (map-elt p-data 'Message)))
+          (let ((p-message (wasabi-chat--unwrap (map-elt p-data 'Message))))
+          (unless (or (map-elt p-message 'reactionMessage)
+                      (wasabi-chat--silent-p p-message))
             (let* ((p-timestamp (map-nested-elt p-data '(Info Timestamp)))
                    (time (wasabi--parse-timestamp p-timestamp))
                    (p-sender-jid (map-nested-elt p-data '(Info Sender)))
@@ -488,8 +498,8 @@ REACTIONS is a hash table of message-id -> list of reactions."
                                                                   :contacts contacts
                                                                   :contact-name contact-name))
                    (content (wasabi-chat--mention-names
-                             (wasabi-chat--parse-content (map-elt p-data 'Message))
-                             (map-elt p-data 'Message)
+                             (wasabi-chat--parse-content p-message)
+                             p-message
                              contacts)))
               (if (and msg-id reactions (map-elt reactions msg-id))
                   `((:message-id . ,msg-id)
@@ -502,7 +512,7 @@ REACTIONS is a hash table of message-id -> list of reactions."
                   (:sender-name . ,p-sender-name)
                   (:timestamp . ,p-timestamp)
                   (:time . ,time)
-                  (:content . ,content))))))
+                  (:content . ,content)))))))
       ;; Fallback: parse from basic fields (outgoing messages without data_json)
       (let* ((is-from-me (string= (map-elt p-message 'sender_jid) "me"))
              (sender-name (if is-from-me "Me" (or contact-name chat-jid)))
@@ -531,7 +541,8 @@ Returns alist with :sender-name, :timestamp, :time and :content.
 For reaction messages, also includes :is-reaction, :target-id and :emoji.
 Returns nil for bookkeeping that is no message; see `wasabi-chat--silent-p'."
   (unless (wasabi-chat--silent-p p-message)
-  (let* ((is-from-me (map-elt p-info 'IsFromMe))
+  (let* ((p-message (wasabi-chat--unwrap p-message))
+         (is-from-me (map-elt p-info 'IsFromMe))
          (sender-jid (map-elt p-info 'Sender))
          (timestamp (map-elt p-info 'Timestamp))
          (push-name (map-elt p-info 'PushName))
@@ -712,16 +723,17 @@ on the chat, and history is the only place to learn the latter.")
   "Return what protocol P-MESSAGE replies to, or nil if it is no reply.
 An alist of :id, the quoted message's ID, :participant, who wrote it,
 and :text, a summary of it."
-  (seq-some (lambda (entry)
-              (let* ((value (cdr entry))
-                     (context (and (consp value) (map-elt value 'contextInfo)))
-                     (id (and (consp context) (map-elt context 'stanzaID))))
-                (when (and (stringp id) (not (string-empty-p id)))
-                  (list (cons :id id)
-                        (cons :participant (map-elt context 'participant))
-                        (cons :text (wasabi-chat--summarize
-                                     (map-elt context 'quotedMessage)))))))
-            (and (consp p-message) p-message)))
+  (let ((p-message (wasabi-chat--unwrap p-message)))
+    (seq-some (lambda (entry)
+                (let* ((value (cdr entry))
+                       (context (and (consp value) (map-elt value 'contextInfo)))
+                       (id (and (consp context) (map-elt context 'stanzaID))))
+                  (when (and (stringp id) (not (string-empty-p id)))
+                    (list (cons :id id)
+                          (cons :participant (map-elt context 'participant))
+                          (cons :text (wasabi-chat--summarize
+                                       (map-elt context 'quotedMessage)))))))
+              (and (consp p-message) p-message))))
 
 ;; Replies sent from here lose their quote on the way into wuzapi's
 ;; history, which stores only their text, so the quote is kept here.
@@ -749,13 +761,14 @@ and :text, a summary of it."
   "Remember that the reply sent as MESSAGE-ID carried the quote QUOTED."
   (when (and (stringp message-id) (not (string-empty-p message-id)) quoted)
     (puthash message-id quoted (wasabi-chat--sent-quotes))
-    (ignore-errors
-      (let ((entries '()))
-        (maphash (lambda (id quoted) (push (cons id quoted) entries))
-                 wasabi-chat--sent-quotes)
-        (with-temp-file (wasabi-chat--sent-quotes-file)
-          (let ((print-length nil) (print-level nil))
-            (prin1 entries (current-buffer))))))))
+    (let ((entries '()))
+      (maphash (lambda (id quoted) (push (cons id quoted) entries))
+               wasabi-chat--sent-quotes)
+      (wasabi--write-data-file
+       (wasabi-chat--sent-quotes-file)
+       (lambda ()
+         (let ((print-length nil) (print-level nil))
+           (prin1 entries (current-buffer))))))))
 
 (defun wasabi-chat--reply-fields (p-message)
   "Return what replying to, or quoting, stored P-MESSAGE needs.
@@ -873,21 +886,23 @@ The next message sent goes out as the reply.  Cancel with
   (message "Not replying"))
 
 (cl-defun wasabi-chat--parse-reactions (p-messages &key contacts)
-  "Parse reactions from P-MESSAGES and return a hash map of message-id -> reactions.
+  "Parse reactions from P-MESSAGES into message-id -> reactions.
 Each reaction is an alist with :emoji and :sender keys.
 CONTACTS is used to resolve sender names."
   (let ((reactions (make-hash-table :test 'equal))
         (found '()))
     (dolist (p-msg (append p-messages nil))
       (when-let* ((p-data (wasabi-chat--p-data p-msg))
-                  ((map-nested-elt p-data '(Message reactionMessage)))
-                  (p-target-id (map-nested-elt p-data '(Message reactionMessage key ID)))
+                  (reaction (map-elt (wasabi-chat--unwrap
+                                      (map-elt p-data 'Message))
+                                     'reactionMessage))
+                  (p-target-id (map-nested-elt reaction '(key ID)))
                   (p-sender-jid (map-nested-elt p-data '(Info Sender)))
                   (p-sender-name (wasabi-chat--parse-sender-name p-data p-sender-jid
                                                                  :contacts contacts)))
         (push (list (map-nested-elt p-data '(Info Timestamp))
                     p-target-id
-                    (map-nested-elt p-data '(Message reactionMessage text))
+                    (map-elt reaction 'text)
                     p-sender-name)
               found)))
     ;; Oldest first, as they were made: each person has one reaction to a
@@ -938,18 +953,24 @@ Messages with reactions will have a :reactions field."
          (reactions (wasabi-chat--parse-reactions p-messages :contacts contacts))
          (parsed (delq nil
                        (mapcar (lambda (p-msg)
-                                 (if-let ((change (wasabi-chat--stored-change p-msg)))
-                                     ;; Not a message: a note against one.
-                                     (progn (wasabi-chat--record-change change) nil)
-                                   (when-let ((message
-                                               (wasabi-chat--parse-message p-msg
-                                                                           :chat-jid chat-jid
-                                                                           :contact-name contact-name
-                                                                           :contacts contacts
-                                                                           :reactions reactions)))
-                                     (append message
-                                             (wasabi-chat--receipt-fields p-msg chat-jid)
-                                             (wasabi-chat--reply-fields p-msg)))))
+                                 (condition-case err
+                                     (if-let ((change (wasabi-chat--stored-change p-msg)))
+                                         ;; Not a message: a note against one.
+                                         (progn (wasabi-chat--record-change change) nil)
+                                       (when-let ((message
+                                                   (wasabi-chat--parse-message p-msg
+                                                                               :chat-jid chat-jid
+                                                                               :contact-name contact-name
+                                                                               :contacts contacts
+                                                                               :reactions reactions)))
+                                         (append message
+                                                 (wasabi-chat--receipt-fields p-msg chat-jid)
+                                                 (wasabi-chat--reply-fields p-msg))))
+                                   (error
+                                    (wasabi--log "Skipping malformed message %s: %s"
+                                                 (map-elt p-msg 'message_id)
+                                                 (error-message-string err))
+                                    nil)))
                                (append p-messages nil)))))
     ;; Parsing learns JID pairings from each message's Info; persist
     ;; whatever this batch turned up, in one go, once the burst of
@@ -1004,17 +1025,19 @@ edits.")
 (defun wasabi-chat--save-changes ()
   "Write the table of changes to disk, if anything is new."
   (when wasabi-chat--changes-dirty
-    (setq wasabi-chat--changes-dirty nil)
-    (ignore-errors
-      (let ((entries '()))
-        (maphash (lambda (id changes) (push (cons id changes) entries))
-                 (wasabi-chat--changes))
-        (with-temp-file (wasabi-chat--changes-file)
-          (let ((print-length nil) (print-level nil))
-            (prin1 entries (current-buffer))))))))
+    (let ((entries '()))
+      (maphash (lambda (id changes) (push (cons id changes) entries))
+               (wasabi-chat--changes))
+      (when (wasabi--write-data-file
+             (wasabi-chat--changes-file)
+             (lambda ()
+               (let ((print-length nil) (print-level nil))
+                 (prin1 entries (current-buffer)))))
+        (setq wasabi-chat--changes-dirty nil)))))
 
 (defun wasabi-chat--edit-text (p-message)
   "Return the text of protocol P-MESSAGE, what an edit changed it to."
+  (setq p-message (wasabi-chat--unwrap p-message))
   (let ((conversation (map-elt p-message 'conversation)))
     (cond
      ((and (stringp conversation) (not (string-empty-p conversation)))
@@ -1029,7 +1052,8 @@ edits.")
 
 An alist of :target, the ID of the message it changes, :kind, either
 `deleted' or `edited', :time, from P-INFO, and for an edit :text."
-  (when-let* ((protocol (map-elt p-message 'protocolMessage))
+  (when-let* ((p-message (wasabi-chat--unwrap p-message))
+              (protocol (map-elt p-message 'protocolMessage))
               ((consp protocol))
               (target (map-nested-elt protocol '(key ID)))
               ((stringp target))
@@ -1209,19 +1233,25 @@ Only each chat's latest message shows them, so older ones are no loss.")
   "Write the most recent receipts to disk, if anything is new."
   (setq wasabi-chat--receipts-save-timer nil)
   (when wasabi-chat--receipts-dirty
-    (setq wasabi-chat--receipts-dirty nil)
-    (ignore-errors
-      (let ((entries '()))
-        (maphash (lambda (id receipts) (push (cons id receipts) entries))
-                 (wasabi-chat--receipts))
-        (setq entries (seq-take (sort entries
-                                      (lambda (a b)
-                                        (> (or (map-elt (cdr a) :seen) 0)
-                                           (or (map-elt (cdr b) :seen) 0))))
-                                wasabi-chat--receipts-kept))
-        (with-temp-file (wasabi-chat--receipts-file)
-          (let ((print-length nil) (print-level nil))
-            (prin1 entries (current-buffer))))))))
+    (let ((entries '()))
+      (maphash (lambda (id receipts) (push (cons id receipts) entries))
+               wasabi-chat--receipts)
+      (setq entries (seq-take (sort entries
+                                    (lambda (a b)
+                                      (> (or (map-elt (cdr a) :seen) 0)
+                                         (or (map-elt (cdr b) :seen) 0))))
+                              wasabi-chat--receipts-kept))
+      (when (wasabi--write-data-file
+             (wasabi-chat--receipts-file)
+             (lambda ()
+               (let ((print-length nil) (print-level nil))
+                 (prin1 entries (current-buffer)))))
+        ;; Keep memory in step with the capped file.
+        (let ((kept (make-hash-table :test 'equal)))
+          (dolist (entry entries)
+            (puthash (car entry) (cdr entry) kept))
+          (setq wasabi-chat--receipts kept
+                wasabi-chat--receipts-dirty nil))))))
 
 (defun wasabi-chat--true-p (value)
   "Return non-nil when JSON VALUE is true, however false was decoded."
@@ -1356,10 +1386,14 @@ many, with who and when on hover."
 (defun wasabi-chat--rerender-message (message)
   "Draw MESSAGE again in place, keeping the rest of the chat as it is.
 Unlike a refresh, this leaves whatever is being typed alone."
-  ;; A message still waiting to be drawn has no place in the buffer yet.
-  (wasabi-chat--flush-pending-render)
   (let ((inhibit-read-only t)
         (id (map-elt message :message-id)))
+    ;; A message still waiting to be drawn has no place in the buffer yet,
+    ;; so update its queued copy and let the render draw it later.
+    (when id
+      (dolist (pending wasabi-chat--render-pending)
+        (when (equal (map-elt pending :message-id) id)
+          (setcar pending message))))
     (save-excursion
       (goto-char (point-min))
       (when-let* ((match (text-property-search-forward 'wasabi-message-id id #'equal))
@@ -1583,9 +1617,10 @@ Shows different bindings depending on whether point is in input area."
                                   (or (map-elt error 'message)
                                       "unknown error"))
                      ;; Restore cleared input
-                     (with-current-buffer chat-buffer
-                       (goto-char (point-max))
-                       (insert text)))
+                     (when (buffer-live-p chat-buffer)
+                       (with-current-buffer chat-buffer
+                         (goto-char (point-max))
+                         (insert text))))
        :on-success (lambda (response)
                      (message "Sent")
                      ;; Response Timestamp is usually a Unix timestamp
@@ -1605,21 +1640,23 @@ Shows different bindings depending on whether point is in input area."
                                        (:quote . ,reply-quote))))
                        ;; wuzapi keeps only the text of what we send.
                        (wasabi-chat--remember-sent-quote (map-elt response 'Id) reply-quote)
-                       (with-current-buffer chat-buffer
-                         (when reply-quote
-                           (wasabi-chat--update-chat :reply-to nil)
-                           (wasabi-chat--update-header-line))
-                         (wasabi-chat--append-message message)
-                         ;; Replying means having read what they sent.
-                         (wasabi-chat--send-read-receipts))
+                       (when (buffer-live-p chat-buffer)
+                         (with-current-buffer chat-buffer
+                           (when reply-quote
+                             (wasabi-chat--update-chat :reply-to nil)
+                             (wasabi-chat--update-header-line))
+                           (wasabi-chat--append-message message)
+                           ;; Replying means having read what they sent.
+                           (wasabi-chat--send-read-receipts)))
                        (wasabi-chat--note-sent chat-jid timestamp-str)
-                       (with-current-buffer chat-buffer
-                         (goto-char (point-max)))
-                       (with-current-buffer chat-buffer
-                         (when (get-buffer-window chat-buffer)
-                           ;; Recenter to bottom (based on `recenter-top-bottom')
-                           (recenter (- -1 (min (max 0 scroll-margin)
-		                                (truncate (/ (window-body-height) 4.0)))) t)))))))))
+                       (when (buffer-live-p chat-buffer)
+                         (with-current-buffer chat-buffer
+                           (goto-char (point-max))
+                           (when (eq (window-buffer (selected-window)) chat-buffer)
+                             ;; Recenter to bottom (based on `recenter-top-bottom')
+                             (recenter (- -1 (min (max 0 scroll-margin)
+                                                  (truncate (/ (window-body-height) 4.0))))
+                                       t))))))))))
 
 ;;; What sending does to the chats list
 
@@ -1805,28 +1842,31 @@ for a file made only to be sent."
                        (funcall cleanup))
          :on-success
          (lambda (response)
-           (message "Sent %s" (file-name-nondirectory original))
-           (let ((shown (or (wasabi-chat--keep-sent-image file (map-elt response 'Id))
-                            file))
-                 (timestamp (format-time-string
-                             "%Y-%m-%dT%H:%M:%S%z"
-                             (or (wasabi--parse-timestamp (map-elt response 'Timestamp))
-                                 (current-time)))))
-           (wasabi-chat--note-sent chat-jid timestamp)
-           (when (buffer-live-p chat-buffer)
-             (with-current-buffer chat-buffer
-               (wasabi-chat--append-message
-                `((:sender-name . "Me")
-                  (:timestamp . ,timestamp)
-                  (:content . ,(wasabi-chat--sent-image-content shown caption))
-                  ;; So it can be replied to straight away.
-                  (:message-id . ,(map-elt response 'Id))
-                  (:from-me . t)))
-               ;; An image in reply is as good as a message for having
-               ;; read what they sent.
-               (wasabi-chat--send-read-receipts))))
-           ;; The kept copy is what the chat draws from now.
-           (funcall cleanup)))))))
+           (unwind-protect
+               (progn
+                 (message "Sent %s" (file-name-nondirectory original))
+                 (let ((shown (or (wasabi-chat--keep-sent-image file (map-elt response 'Id))
+                                  file))
+                       (timestamp (format-time-string
+                                   "%Y-%m-%dT%H:%M:%S%z"
+                                   (or (wasabi--parse-timestamp
+                                        (map-elt response 'Timestamp))
+                                       (current-time)))))
+                   (wasabi-chat--note-sent chat-jid timestamp)
+                   (when (buffer-live-p chat-buffer)
+                     (with-current-buffer chat-buffer
+                       (wasabi-chat--append-message
+                        `((:sender-name . "Me")
+                          (:timestamp . ,timestamp)
+                          (:content . ,(wasabi-chat--sent-image-content shown caption))
+                          ;; So it can be replied to straight away.
+                          (:message-id . ,(map-elt response 'Id))
+                          (:from-me . t)))
+                       ;; An image in reply is as good as a message for having
+                       ;; read what they sent.
+                       (wasabi-chat--send-read-receipts)))))
+             ;; The kept copy is what the chat draws from now.
+             (funcall cleanup))))))))
 
 (defconst wasabi-chat--shrink-steps
   '((1600 85) (1600 75) (1280 70) (1024 65) (800 60))
@@ -2052,14 +2092,16 @@ Returns (PNG . t), or nil."
   "Return (FILE . TEMPORARY) for the image on the clipboard, or nil.
 FILE is a picture saved for sending, and TEMPORARY, or an image file
 copied in a file manager, which is sent as it is."
-  (let ((png (make-temp-file "wasabi-clipboard-" nil ".png")))
-    (or (if (memq system-type '(windows-nt cygwin))
-            (wasabi-chat--clipboard-image-w32 png)
-          (or (wasabi-chat--clipboard-image-gui png)
-              (wasabi-chat--clipboard-image-command png)))
-        (progn
-          (ignore-errors (delete-file png))
-          nil))))
+  (let* ((png (make-temp-file "wasabi-clipboard-" nil ".png"))
+         (found (if (memq system-type '(windows-nt cygwin))
+                    (wasabi-chat--clipboard-image-w32 png)
+                  (or (wasabi-chat--clipboard-image-gui png)
+                      (wasabi-chat--clipboard-image-command png)))))
+    ;; When the clipboard holds an image file, or no image at all, the
+    ;; eagerly made PNG is unused; only keep it when it is the result.
+    (unless (and found (equal (car found) png))
+      (ignore-errors (delete-file png)))
+    found))
 
 (defun wasabi-chat--read-caption-for (file)
   "Ask for a caption for FILE, showing it so it is not sent unseen."
@@ -2392,14 +2434,8 @@ message drawn.  Return (REST . DAY), REST being what is left to draw."
 (defun wasabi-chat--cancel-render ()
   "Stop drawing this chat and forget the messages still waiting."
   (wasabi-chat--cancel-render-timer)
-  (setq wasabi-chat--render-pending nil))
-
-(defun wasabi-chat--flush-pending-render ()
-  "Draw the messages still waiting to be drawn, now."
-  (when wasabi-chat--render-pending
-    (wasabi-chat--cancel-render-timer)
-    (while wasabi-chat--render-pending
-      (wasabi-chat--render-step))))
+  (setq wasabi-chat--render-pending nil
+        wasabi-chat--render-recenter nil))
 
 (defun wasabi-chat--render-step (&optional schedule)
   "Draw the next chunk of this chat's messages.
@@ -2409,6 +2445,8 @@ With SCHEDULE, arrange for the chunk after it too."
     (let* ((in-prompt (and wasabi-chat--prompt-marker
                            (>= (point) wasabi-chat--prompt-marker)))
            (point-marker (unless in-prompt (copy-marker (point))))
+           (input-offset (when in-prompt
+                           (- (point) wasabi-chat--input-start-marker)))
            (saved-input (when wasabi-chat--prompt-marker
                           (wasabi-chat--get-prompt-input)))
            (inhibit-read-only t))
@@ -2427,11 +2465,25 @@ With SCHEDULE, arrange for the chunk after it too."
       (when (and saved-input (not (string-empty-p saved-input)))
         (goto-char (point-max))
         (insert saved-input))
-      (unless in-prompt
-        (goto-char point-marker))
+      (cond
+       (in-prompt
+        ;; Keep point where it was inside the draft, rather than at its end.
+        (goto-char (min (point-max)
+                        (+ wasabi-chat--input-start-marker
+                           (max 0 (or input-offset 0))))))
+       (point-marker
+        (goto-char point-marker)))
       (when point-marker
         (set-marker point-marker nil))
       (wasabi-chat--load-stickers)
+      (when (and (null wasabi-chat--render-pending)
+                 wasabi-chat--render-recenter)
+        (setq wasabi-chat--render-recenter nil)
+        (when (eq (window-buffer (selected-window)) (current-buffer))
+          (recenter (- -1 (min (max 0 scroll-margin)
+                               (truncate (/ (window-body-height) 4.0))))
+                    t))
+        (wasabi-chat--update-header-line))
       (when (and schedule wasabi-chat--render-pending)
         (wasabi-chat--schedule-render)))))
 
@@ -2464,51 +2516,58 @@ Updates :messages list and :max-sender-width in chat state."
     (error "Not in a chat buffer"))
   (unless message
     (error "message is required"))
-  ;; Draw what is still waiting first, so this message lands after it.
-  (wasabi-chat--flush-pending-render)
-  (let ((inhibit-read-only t)
-        (saved-input nil))
-    (when wasabi-chat--prompt-marker
-      ;; Save any user input before deleting the prompt
-      (setq saved-input (wasabi-chat--get-prompt-input))
-      ;; Delete the existing prompt
-      (delete-region wasabi-chat--prompt-marker (point-max)))
-    (goto-char (point-max))
-    (let* ((start (point))
-           (sender-width (string-width (map-elt message :sender-name)))
-           (old-max-width (or (map-elt wasabi-chat--chat :max-sender-width) 0))
-           (new-max-width (max old-max-width sender-width))
-           (updated-messages (append (map-elt wasabi-chat--chat :messages)
-                                     (list message)))
-           (previous-own-id (wasabi-chat--latest-own-id
-                             (map-elt wasabi-chat--chat :messages))))
-      ;; Update chat state with new messages and max-width
-      (when-let ((heading (wasabi-chat--day-heading
-                           message
-                           (wasabi-chat--last-day
-                            (map-elt wasabi-chat--chat :messages)))))
-        (insert heading))
-      (wasabi-chat--update-chat :max-sender-width new-max-width)
-      (wasabi-chat--update-chat :messages updated-messages)
-      ;; Render the message
-      (insert (wasabi-chat--render message))
-      (put-text-property start (point) 'read-only t)
-      (wasabi-chat--setup-prompt)
-      ;; Only the latest of what we sent says whether it was read, so
-      ;; the one before gives up its line.
-      (when (and (map-elt message :from-me)
-                 previous-own-id
-                 (not (equal previous-own-id (map-elt message :message-id))))
-        (wasabi-chat--rerender-id previous-own-id)))
-    ;; Restore saved input
-    (when (and saved-input (not (string-empty-p saved-input)))
-      (goto-char (point-max))
-      (insert saved-input))
-    ;; Recenter to bottom (based on `recenter-top-bottom')
-    (recenter (- -1 (min (max 0 scroll-margin)
-		         (truncate (/ (window-body-height) 4.0)))) t)
-    (wasabi-chat--update-header-line))
-  (wasabi-chat--load-stickers))
+  (let* ((sender-width (string-width (map-elt message :sender-name)))
+         (old-max-width (or (map-elt wasabi-chat--chat :max-sender-width) 0))
+         (new-max-width (max old-max-width sender-width))
+         (old-messages (map-elt wasabi-chat--chat :messages))
+         (updated-messages (append old-messages (list message)))
+         (previous-own-id (wasabi-chat--latest-own-id old-messages)))
+    (wasabi-chat--update-chat :max-sender-width new-max-width)
+    (wasabi-chat--update-chat :messages updated-messages)
+    ;; Only the latest of what we sent says whether it was read, so the
+    ;; one before gives up its line.
+    (when (and (map-elt message :from-me)
+               previous-own-id
+               (not (equal previous-own-id (map-elt message :message-id))))
+      (wasabi-chat--rerender-id previous-own-id))
+    (if wasabi-chat--render-pending
+        (progn
+          ;; Do not draw the whole backlog synchronously: queue the live
+          ;; message after it and let the chunk timer reach it.
+          (setcdr (last wasabi-chat--render-pending) (list message))
+          (setq wasabi-chat--render-latest-own-id
+                (wasabi-chat--latest-own-id updated-messages)
+                wasabi-chat--render-recenter t)
+          (unless (timerp wasabi-chat--render-timer)
+            (wasabi-chat--schedule-render))
+          (wasabi-chat--update-header-line))
+      (let ((inhibit-read-only t)
+            (saved-input nil))
+        (when wasabi-chat--prompt-marker
+          ;; Save any user input before deleting the prompt
+          (setq saved-input (wasabi-chat--get-prompt-input))
+          ;; Delete the existing prompt
+          (delete-region wasabi-chat--prompt-marker (point-max)))
+        (goto-char (point-max))
+        (let ((start (point)))
+          (when-let ((heading (wasabi-chat--day-heading
+                               message
+                               (wasabi-chat--last-day old-messages))))
+            (insert heading))
+          (insert (wasabi-chat--render message))
+          (put-text-property start (point) 'read-only t)
+          (wasabi-chat--setup-prompt))
+        ;; Restore saved input
+        (when (and saved-input (not (string-empty-p saved-input)))
+          (goto-char (point-max))
+          (insert saved-input))
+        ;; Recenter only when this chat is the selected window's buffer.
+        (when (eq (window-buffer (selected-window)) (current-buffer))
+          (recenter (- -1 (min (max 0 scroll-margin)
+                               (truncate (/ (window-body-height) 4.0))))
+                    t))
+        (wasabi-chat--update-header-line)
+        (wasabi-chat--load-stickers)))))
 
 (cl-defun wasabi-chat--add-reaction (&key target-id emoji sender)
   "Add a reaction to an existing message with TARGET-ID.
@@ -2641,7 +2700,7 @@ Displays messages in a two-column format: sender | message."
                         :data-url (map-elt response 'Data)
                         :mimetype mimetype
                         :file-sha256 file-sha256))
-         :on-failure (lambda (error)
+         :on-failure (lambda (_error)
                        (message "Failed to download video")))))))
 
 (cl-defun wasabi-chat--save-and-play-video (&key data-url mimetype file-sha256)
@@ -2690,9 +2749,9 @@ FILE-SHA256 is used to create a unique filename."
      ;; Linux
      ((eq system-type 'gnu/linux)
       (start-process "open-video" nil "xdg-open" file-path))
-     ;; Windows
-     ((memq system-type '(windows-nt ms-dos))
-      (start-process "open-video" nil "cmd" "/c" "start" "" file-path))
+     ;; Windows: shell-execute avoids cmd.exe interpreting &, % and ().
+     ((eq system-type 'windows-nt)
+      (w32-shell-execute "open" (convert-standard-filename file-path)))
      ;; Fallback
      (t
       (browse-url-of-file file-path)))))
@@ -2748,7 +2807,7 @@ FILE-SHA256 is used to create a unique filename."
                         :file-path cached-file
                         :width width
                         :height height))
-         :on-failure (lambda (error)
+         :on-failure (lambda (_error)
                        (message "Failed to download image")))))))
 
 (defun wasabi-chat--sticker-cache-file (file-sha256 mimetype)
@@ -2793,7 +2852,10 @@ nothing to round off, and the wrapper would flatten an animated one."
       (wasabi-chat--scale-image data (wasabi-chat--image-type file-path data)))))
 
 (defvar wasabi-chat--stickers-fetched (make-hash-table :test 'equal)
-  "Stickers fetched, or attempted, this session, keyed by file hash.")
+  "Stickers successfully fetched this session, keyed by file hash.")
+
+(defvar wasabi-chat--stickers-fetching (make-hash-table :test 'equal)
+  "Stickers with a download in flight this session, keyed by file hash.")
 
 (defun wasabi-chat--sticker-regions ()
   "Return the (BEGIN . END) of every sticker shown in the current buffer."
@@ -2860,14 +2922,21 @@ that have played alone."
             (when (ignore-errors (image-multi-frame-p image))
               (image-animate image 0 wasabi-chat-animate-stickers))))))))
 
-(defun wasabi-chat--animation-timers ()
-  "Return the timers playing images that were started in this buffer."
-  (seq-filter (lambda (timer)
-                (and (eq (timer--function timer) #'image-animate-timeout)
-                     (eq (plist-get (cdr (car-safe (timer--args timer)))
-                                    :animate-buffer)
-                         (current-buffer))))
-              timer-list))
+(defun wasabi-chat--animation-timers (&optional buffer)
+  "Return timers playing images that were started in BUFFER.
+BUFFER defaults to the current buffer."
+  (let ((buffer (or buffer (current-buffer))))
+    (seq-filter (lambda (timer)
+                  (and (eq (timer--function timer) #'image-animate-timeout)
+                       (eq (plist-get (cdr (car-safe (timer--args timer)))
+                                      :animate-buffer)
+                           buffer)))
+                timer-list)))
+
+(defun wasabi-chat--stop-photo-animation ()
+  "Cancel image animations running in the current buffer."
+  (dolist (timer (wasabi-chat--animation-timers (current-buffer)))
+    (cancel-timer timer)))
 
 (defun wasabi-chat--sync-animations (&optional _frame)
   "Bring every chat's stickers in line with `wasabi-chat-animate-stickers'."
@@ -2914,11 +2983,14 @@ is on screen instead of waiting to be asked for."
                (cache-file (wasabi-chat--sticker-cache-file file-sha256 mimetype)))
           (when (and cache-file
                      (not (gethash file-sha256 pending))
-                     (not (gethash file-sha256 wasabi-chat--stickers-fetched)))
+                     (not (gethash file-sha256 wasabi-chat--stickers-fetched))
+                     (not (gethash file-sha256 wasabi-chat--stickers-fetching)))
             (puthash file-sha256 t pending)
             (if (file-exists-p cache-file)
-                (wasabi-chat--show-sticker file-sha256 cache-file)
-              (puthash file-sha256 t wasabi-chat--stickers-fetched)
+                (progn
+                  (puthash file-sha256 t wasabi-chat--stickers-fetched)
+                  (wasabi-chat--show-sticker file-sha256 cache-file))
+              (puthash file-sha256 t wasabi-chat--stickers-fetching)
               (wasabi-chat--fetch-sticker
                :chat-buffer chat-buffer
                :file-sha256 file-sha256
@@ -2952,13 +3024,18 @@ without asking again."
        :file-length file-length
        :on-success
        (lambda (response)
+         (remhash file-sha256 wasabi-chat--stickers-fetching)
          (when-let ((data-url (map-elt response 'Data)))
-           (when (wasabi-chat--save-media data-url cache-file)
-             (when (buffer-live-p chat-buffer)
-               (with-current-buffer chat-buffer
-                 (wasabi-chat--show-sticker file-sha256 cache-file))))))
+           (if (wasabi-chat--save-media data-url cache-file)
+               (progn
+                 (puthash file-sha256 t wasabi-chat--stickers-fetched)
+                 (when (buffer-live-p chat-buffer)
+                   (with-current-buffer chat-buffer
+                     (wasabi-chat--show-sticker file-sha256 cache-file))))
+             (wasabi--log "Couldn't save sticker %s" cache-file))))
        :on-failure
        (lambda (error)
+         (remhash file-sha256 wasabi-chat--stickers-fetching)
          (wasabi--log "Failed to download sticker: %s"
                       (or (map-elt error 'message) "unknown")))))))
 
@@ -3043,6 +3120,7 @@ records what WhatsApp claimed the MIME type was."
 
 (cl-defun wasabi-chat--display-cached-image (file-path width height)
   "Display cached image from FILE-PATH."
+  (ignore width height)
   (let* ((image-data (with-temp-buffer
                        (set-buffer-multibyte nil)
                        (insert-file-contents-literally file-path)
@@ -3054,6 +3132,8 @@ records what WhatsApp claimed the MIME type was."
       (user-error "This Emacs cannot display %s images (saved to %s)"
                   image-type file-path))
     (with-current-buffer photo-buffer
+      (wasabi-chat--stop-photo-animation)
+      (add-hook 'kill-buffer-hook #'wasabi-chat--stop-photo-animation nil t)
       (let ((inhibit-read-only t))
         (erase-buffer)
         (fundamental-mode)
@@ -3067,24 +3147,28 @@ records what WhatsApp claimed the MIME type was."
            (win-height (window-pixel-height))
            (max-height (- win-height 60))
            (max-width win-width)
+           (image-position nil)
            (image (create-image image-data image-type t
                                 :max-width max-width
                                 :max-height max-height)))
       (with-current-buffer photo-buffer
         (let ((inhibit-read-only t))
           (goto-char (point-max))
+          (setq image-position (point))
           (insert (propertize "🌄" 'display image))
           (insert "\n")
           (goto-char (point-min))))
-      ;; Animated stickers and GIFs play on their own, looping.
+      ;; Animated stickers and GIFs play on their own, looping.  POSITION
+      ;; lets Emacs stop them once the image is no longer displayed.
       (when (image-multi-frame-p image)
-        (image-animate image nil t)))))
+        (image-animate image nil t image-position)))))
 
 (cl-defun wasabi-chat--save-and-display-image (&key data-url mimetype file-path width height)
   "Save image to FILE-PATH and display it.
 DATA-URL is the base64-encoded data URL from the backend.
 MIMETYPE is the image MIME type.
 FILE-PATH is where to save the cached image."
+  (ignore mimetype)
   (unless data-url
     (error ":data-url is required"))
   ;; Extract base64 data from data URL
@@ -3102,6 +3186,7 @@ FILE-PATH is where to save the cached image."
   "Display image in *Wasabi photo* buffer.
 DATA-URL is the base64-encoded data URL from the backend.
 MIMETYPE is the image MIME type."
+  (ignore width height)
   (unless data-url
     (error ":data-url is required"))
   ;; Extract base64 data from data URL (format: "data:image/jpeg;base64,...")
@@ -3117,6 +3202,8 @@ MIMETYPE is the image MIME type."
                       (t 'imagemagick)))
          (photo-buffer (get-buffer-create "*Wasabi photo*")))
     (with-current-buffer photo-buffer
+      (wasabi-chat--stop-photo-animation)
+      (add-hook 'kill-buffer-hook #'wasabi-chat--stop-photo-animation nil t)
       (let ((inhibit-read-only t))
         (erase-buffer)
         (fundamental-mode)
