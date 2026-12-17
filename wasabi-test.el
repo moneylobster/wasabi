@@ -835,6 +835,30 @@
   (should-error (wasabi--make-chat-history-request :token "tok"))
   (should-error (wasabi--make-chat-history-request :chat-jid "index")))
 
+(ert-deftest wasabi-test-history-fetches-jids-together ()
+  ;; One conversation can live under two JIDs; asking for both in
+  ;; parallel avoids waiting for one database query before the other.
+  (with-temp-buffer
+    (wasabi-mode)
+    (setq wasabi--state (list (cons :client 'client)))
+    (let ((pending '())
+          (done nil))
+      (cl-letf (((symbol-function 'acp-send-request)
+                 (lambda (&rest args)
+                   (push args pending))))
+        (wasabi--fetch-chat-messages
+         :jids '("1@s.whatsapp.net" "2@lid")
+         :on-complete (lambda (messages) (setq done messages)))
+        (should (= (length pending) 2))
+        ;; Answer just one: completion must wait for the other.
+        (funcall (plist-get (car pending) :on-success)
+                 '(((message_id . "M1"))))
+        (should-not done)
+        (funcall (plist-get (cadr pending) :on-failure)
+                 '((message . "no history")))
+        (should (equal (mapcar (lambda (m) (map-elt m 'message_id)) done)
+                       '("M1")))))))
+
 (ert-deftest wasabi-test-messages-sorted-by-their-own-times ()
   ;; The rows arrive ordered by when wuzapi wrote them, so what came
   ;; back last is not what was said last.  Sorting has to use the time

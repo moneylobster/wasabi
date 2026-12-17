@@ -43,6 +43,7 @@
 (declare-function wasabi--face-height-pixels "wasabi")
 (declare-function wasabi--header-graphical-p "wasabi")
 (declare-function wasabi--log "wasabi")
+(declare-function wasabi--contacts-table "wasabi")
 (declare-function wasabi--write-data-file "wasabi")
 (declare-function wasabi--send-chat-history-request "wasabi")
 (defvar wasabi-video-player-function)
@@ -949,7 +950,10 @@ Unreadable times sort first, as `wasabi--timestamp-older-p' does."
   "Parse array of protocol messages into list of internal display messages.
 Returns list of message alists, sorted by timestamp (oldest first).
 Messages with reactions will have a :reactions field."
-  (let* ((wasabi-chat--p-data-cache (make-hash-table :test 'eq))
+  (let* (;; One hash table for the whole batch: looking up a name in the
+         ;; contacts alist used to scan every contact for every message.
+         (contacts (wasabi--contacts-table contacts))
+         (wasabi-chat--p-data-cache (make-hash-table :test 'eq))
          (reactions (wasabi-chat--parse-reactions p-messages :contacts contacts))
          (parsed (delq nil
                        (mapcar (lambda (p-msg)
@@ -2851,9 +2855,6 @@ nothing to round off, and the wrapper would flatten an animated one."
                   (buffer-string))))
       (wasabi-chat--scale-image data (wasabi-chat--image-type file-path data)))))
 
-(defvar wasabi-chat--stickers-fetched (make-hash-table :test 'equal)
-  "Stickers successfully fetched this session, keyed by file hash.")
-
 (defvar wasabi-chat--stickers-fetching (make-hash-table :test 'equal)
   "Stickers with a download in flight this session, keyed by file hash.")
 
@@ -2869,17 +2870,30 @@ nothing to round off, and the wrapper would flatten an animated one."
         (setq position end)))
     (nreverse regions)))
 
+(defun wasabi-chat--apply-sticker-image (file-sha256 image)
+  "Draw IMAGE over every FILE-SHA256 placeholder in this buffer."
+  (let ((inhibit-read-only t))
+    (dolist (region (wasabi-chat--sticker-regions))
+      (when (equal (get-text-property (car region) 'sticker-file-sha256)
+                   file-sha256)
+        ;; A text property, not a re-render: the placeholder keeps its
+        ;; keymap, so RET still opens the sticker at full size.
+        (put-text-property (car region) (cdr region) 'display image)))
+    (wasabi-chat--animate-stickers)))
+
 (defun wasabi-chat--show-sticker (file-sha256 file-path)
   "Draw the sticker cached at FILE-PATH over every FILE-SHA256 placeholder."
   (when-let ((image (wasabi-chat--sticker-image file-path)))
-    (let ((inhibit-read-only t))
-      (dolist (region (wasabi-chat--sticker-regions))
-        (when (equal (get-text-property (car region) 'sticker-file-sha256)
-                     file-sha256)
-          ;; A text property, not a re-render: the placeholder keeps its
-          ;; keymap, so RET still opens the sticker at full size.
-          (put-text-property (car region) (cdr region) 'display image)))
-      (wasabi-chat--animate-stickers))))
+    (wasabi-chat--apply-sticker-image file-sha256 image)))
+
+(defun wasabi-chat--show-sticker-everywhere (file-sha256 file-path)
+  "Draw sticker FILE-SHA256 at FILE-PATH in every live chat buffer."
+  (when-let ((image (wasabi-chat--sticker-image file-path)))
+    (dolist (buffer (buffer-list))
+      (when (buffer-live-p buffer)
+        (with-current-buffer buffer
+          (when (eq major-mode 'wasabi-chat-mode)
+            (wasabi-chat--apply-sticker-image file-sha256 image)))))))
 
 ;;; Animated stickers
 
@@ -2974,41 +2988,41 @@ Stickers usually arrive without a preview, and a sticker is the message
 rather than an attachment to it, so they are fetched as soon as the chat
 is on screen instead of waiting to be asked for."
   (when (get-buffer "*Wasabi*")
-    (let ((chat-buffer (current-buffer))
-          (pending (make-hash-table :test 'equal)))
+    (let ((pending (make-hash-table :test 'equal)))
       (dolist (region (wasabi-chat--sticker-regions))
         (let* ((position (car region))
                (file-sha256 (get-text-property position 'sticker-file-sha256))
                (mimetype (get-text-property position 'sticker-mimetype))
+               (url (get-text-property position 'sticker-url))
                (cache-file (wasabi-chat--sticker-cache-file file-sha256 mimetype)))
-          (when (and cache-file
-                     (not (gethash file-sha256 pending))
-                     (not (gethash file-sha256 wasabi-chat--stickers-fetched))
-                     (not (gethash file-sha256 wasabi-chat--stickers-fetching)))
-            (puthash file-sha256 t pending)
-            (if (file-exists-p cache-file)
-                (progn
-                  (puthash file-sha256 t wasabi-chat--stickers-fetched)
-                  (wasabi-chat--show-sticker file-sha256 cache-file))
+          (when cache-file
+            (cond
+             ;; The file is the truth: a cached sticker is drawn now even
+             ;; if another chat fetched it while this one was waiting.
+             ((file-exists-p cache-file)
+              (wasabi-chat--show-sticker file-sha256 cache-file))
+             ((and url
+                   (not (gethash file-sha256 pending))
+                   (not (gethash file-sha256 wasabi-chat--stickers-fetching)))
+              (puthash file-sha256 t pending)
               (puthash file-sha256 t wasabi-chat--stickers-fetching)
               (wasabi-chat--fetch-sticker
-               :chat-buffer chat-buffer
                :file-sha256 file-sha256
                :cache-file cache-file
-               :url (get-text-property position 'sticker-url)
+               :url url
                :direct-path (get-text-property position 'sticker-direct-path)
                :media-key (get-text-property position 'sticker-media-key)
                :mimetype mimetype
                :file-enc-sha256 (get-text-property position
                                                    'sticker-file-enc-sha256)
-               :file-length (get-text-property position 'sticker-file-length))))))
+               :file-length (get-text-property position 'sticker-file-length)))))))
       ;; Those already cached were drawn as the chat was.
       (wasabi-chat--animate-stickers))))
 
-(cl-defun wasabi-chat--fetch-sticker (&key chat-buffer file-sha256 cache-file url
+(cl-defun wasabi-chat--fetch-sticker (&key file-sha256 cache-file url
                                            direct-path media-key mimetype
                                            file-enc-sha256 file-length)
-  "Download the sticker at URL and draw it into CHAT-BUFFER.
+  "Download the sticker at URL and draw it wherever it is shown.
 
 Saves it at CACHE-FILE, named after FILE-SHA256, so later chats draw it
 without asking again."
@@ -3027,11 +3041,9 @@ without asking again."
          (remhash file-sha256 wasabi-chat--stickers-fetching)
          (when-let ((data-url (map-elt response 'Data)))
            (if (wasabi-chat--save-media data-url cache-file)
-               (progn
-                 (puthash file-sha256 t wasabi-chat--stickers-fetched)
-                 (when (buffer-live-p chat-buffer)
-                   (with-current-buffer chat-buffer
-                     (wasabi-chat--show-sticker file-sha256 cache-file))))
+               ;; Any chat showing this sticker gets it now, including one
+               ;; opened while the download was in flight.
+               (wasabi-chat--show-sticker-everywhere file-sha256 cache-file)
              (wasabi--log "Couldn't save sticker %s" cache-file))))
        :on-failure
        (lambda (error)

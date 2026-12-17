@@ -1089,28 +1089,28 @@ Invoke ON-FINISHED on success."
 
 Calls ON-COMPLETE with every message gathered, accumulated in ACC.  A
 JID whose history cannot be fetched is logged and skipped rather than
-losing the rest."
+losing the rest.  The requests are sent together: a conversation stored
+under two JIDs should not wait for one query before asking the other."
   (if (null jids)
       (funcall on-complete acc)
-    (let ((jid (car jids)))
-      (acp-send-request
-       :client (map-elt (wasabi--state) :client)
-       :request (wasabi--make-chat-history-request
-                 :token wasabi-user-token
-                 :chat-jid jid
-                 :limit wasabi-chat-history-limit)
-       :on-success (lambda (response)
-                     (wasabi--fetch-chat-messages
-                      :jids (cdr jids)
-                      :acc (append acc (append response nil))
-                      :on-complete on-complete))
-       :on-failure (lambda (error)
-                     (wasabi--log "Failed to fetch chat history for %s: %s"
-                                  jid (or (map-elt error 'message) "unknown"))
-                     (wasabi--fetch-chat-messages
-                      :jids (cdr jids)
-                      :acc acc
-                      :on-complete on-complete))))))
+    (let ((remaining (length jids))
+          (messages (append acc nil)))
+      (dolist (jid jids)
+        (acp-send-request
+         :client (map-elt (wasabi--state) :client)
+         :request (wasabi--make-chat-history-request
+                   :token wasabi-user-token
+                   :chat-jid jid
+                   :limit wasabi-chat-history-limit)
+         :on-success (lambda (response)
+                       (setq messages (append messages (append response nil)))
+                       (when (<= (cl-decf remaining) 0)
+                         (funcall on-complete messages)))
+         :on-failure (lambda (error)
+                       (wasabi--log "Failed to fetch chat history for %s: %s"
+                                    jid (or (map-elt error 'message) "unknown"))
+                       (when (<= (cl-decf remaining) 0)
+                         (funcall on-complete messages))))))))
 
 (defun wasabi--dedupe-messages (p-messages)
   "Drop P-MESSAGES that repeat a message_id, keeping the first seen.
@@ -1981,18 +1981,28 @@ FACE when non-nil applies the specified face to the text."
       ;; tests do) must never write to the user's data directory.
       (add-hook 'kill-emacs-hook #'wasabi--flush-pending-data)
       (add-hook 'window-size-change-functions
-                (lambda (_frame)
-                  (with-current-buffer wasabi-buffer
-                    (when (map-nested-elt (wasabi--state) '(:status :message))
-                      (wasabi--refresh)))) nil t)
+                #'wasabi--redraw-loading-message nil t)
       (add-hook 'window-configuration-change-hook
-                (lambda ()
-                  (with-current-buffer wasabi-buffer
-                    (when (map-nested-elt (wasabi--state) '(:status :message))
-                      (wasabi--refresh)))) nil t)
+                #'wasabi--redraw-loading-message nil t)
       (wasabi--initialize :wasabi-buffer wasabi-buffer))
     (switch-to-buffer wasabi-buffer)
     (wasabi--refresh)))
+
+(defun wasabi--redraw-loading-message (&rest _ignored)
+  "Keep the centered status screen centered when the window changes.
+
+Only while that screen is showing: a window change while the chat list
+is displayed, such as closing any buffer, must not re-render the whole
+list."
+  (when-let ((buffer (get-buffer "*Wasabi*")))
+    (when (get-buffer-window buffer)
+      (with-current-buffer buffer
+        (when (derived-mode-p 'wasabi-mode)
+          (let ((status (map-elt (wasabi--state) :status)))
+            (when (and (not (eq (map-elt status :type) 'ready))
+                       (not (map-elt status :silent))
+                       (map-elt status :message))
+              (wasabi--refresh))))))))
 
 (defun wasabi--buffer ()
   "Get the `wasabi'.
@@ -2482,11 +2492,13 @@ periodically instead of waiting for a lull."
 For example, shut down wuzapi process."
   (unless (derived-mode-p 'wasabi-mode)
     (error "Not in a chats buffer"))
-  ;; Nothing deferred should outlive the buffer.
+  ;; Nothing deferred should outlive the buffer.  Do not wait for the
+  ;; process here: killing a buffer must return immediately, and wuzapi
+  ;; exits on SIGTERM without needing us to block Emacs.
   (wasabi--cancel-timers)
   (wasabi--flush-pending-data)
   (when-let ((client (and wasabi--state (map-elt wasabi--state :client))))
-    (wasabi--shutdown-client client t)))
+    (wasabi--shutdown-client client nil)))
 
 ;; Protocol parsing functions
 

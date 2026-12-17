@@ -157,6 +157,62 @@
         (should (eq (car (get-text-property (car (nth 1 regions)) 'display)) 'image))
         (should-not (get-text-property (car (nth 2 regions)) 'display))))))
 
+(ert-deftest wasabi-chat-test-sticker-download-draws-in-every-open-chat ()
+  (let* ((wasabi-send-read-receipts nil)
+         (wasabi-data-dir (wasabi-test--temp-dir))
+         (wasabi-chat--stickers-fetching (make-hash-table :test 'equal))
+         (p-data '((Info (Sender . "1@s.whatsapp.net")
+                         (Timestamp . "2026-11-01T12:00:00Z")
+                         (Chat . "2@s.whatsapp.net"))
+                   (Message (stickerMessage (URL . "https://example.com/s")
+                                            (mimetype . "image/png")
+                                            (fileSHA256 . "shared-sticker")
+                                            (fileLength . 8)))))
+         (row (list (cons 'message_id "S1")
+                    (cons 'chat_jid "2@s.whatsapp.net")
+                    (cons 'sender_jid "1@s.whatsapp.net")
+                    (cons 'timestamp "2026-11-01T12:00:00Z")
+                    (cons 'data_json (json-encode p-data))))
+         (messages (wasabi-chat--parse-messages
+                    (list row) :chat-jid "2@s.whatsapp.net"))
+         (buffers (list (generate-new-buffer "*sticker-chat-a*")
+                        (generate-new-buffer "*sticker-chat-b*")))
+         (requests 0)
+         (finish nil))
+    (unwind-protect
+        (progn
+          (cl-letf (((symbol-function 'wasabi--send-download-image-request)
+                     (lambda (&rest args)
+                       (setq requests (1+ requests)
+                             finish (plist-get args :on-success)))))
+            (with-current-buffer (get-buffer-create "*Wasabi*")
+              (wasabi-mode)
+              (setq wasabi--state (wasabi--make-state :wasabi-buffer (current-buffer))))
+            (dolist (buffer buffers)
+              (with-current-buffer buffer
+                (wasabi-chat-mode)
+                (setq wasabi-chat--chat
+                      (wasabi-chat--make-chat :chat-jid "2@s.whatsapp.net"))
+                (wasabi-chat--refresh messages)))
+            ;; Both chats show the sticker, but only one download is sent.
+            (should (= requests 1))
+            (funcall finish
+                     (list (cons 'Data
+                                 (concat "data:image/png;base64,"
+                                         wasabi-chat-test--png))))
+            ;; The chat opened while the download was in flight gets it too.
+            (dolist (buffer buffers)
+              (with-current-buffer buffer
+                (should (eq (car-safe
+                             (get-text-property
+                              (car (car (wasabi-chat--sticker-regions)))
+                              'display))
+                            'image))))))
+      (dolist (buffer buffers)
+        (when (buffer-live-p buffer) (kill-buffer buffer)))
+      (when-let ((wasabi (get-buffer "*Wasabi*")))
+        (kill-buffer wasabi)))))
+
 (ert-deftest wasabi-chat-test-show-sticker-keeps-text-actionable ()
   (let* ((wasabi-data-dir (wasabi-test--temp-dir))
          (cache-file (expand-file-name "s1.png" wasabi-data-dir)))
