@@ -94,19 +94,16 @@ Keys:
   "Marker for the start of user input.")
 
 (defvar-local wasabi-chat--render-pending nil
-  "Messages still waiting to be drawn in this buffer, or nil.")
+  "Older messages still to be prepended, newest first.")
 
-(defvar-local wasabi-chat--render-day nil
-  "The day of the last message drawn while rendering.")
+(defvar-local wasabi-chat--render-anchor nil
+  "Marker before the already-rendered messages older chunks go above.")
 
 (defvar-local wasabi-chat--render-latest-own-id nil
   "The latest message we sent, as of the render being drawn.")
 
 (defvar-local wasabi-chat--render-timer nil
   "Timer drawing the rest of this buffer's messages, if any.")
-
-(defvar-local wasabi-chat--render-recenter nil
-  "Non-nil when the next completed pending render should recenter.")
 
 (defun wasabi-chat--update-chat (key value)
   "Update KEY in wasabi-chat--chat with VALUE, preserving other keys."
@@ -2387,19 +2384,31 @@ RECEIPT, when given, is a line under it saying whether it was read."
   "Render internal format MESSAGES to current buffer.
 MESSAGES is a list of alists with :sender-name, :timestamp, :content.
 
-Long chats are drawn a chunk at a time, so Emacs keeps answering while
-the rest are drawn."
+The newest chunk is drawn synchronously so the chat opens at what was
+just said.  Older messages are prepended above it a chunk at a time."
   (let* ((latest-own-id (wasabi-chat--latest-own-id messages))
+         (chunk-size (max 1 wasabi-chat-render-chunk-size))
+         (older-count (max 0 (- (length messages) chunk-size)))
+         (older (seq-take messages older-count))
+         (newest (nthcdr older-count messages))
+         (pending (reverse older))
          (start (point)))
     (insert "\n")
-    (setq wasabi-chat--render-latest-own-id latest-own-id
-          wasabi-chat--render-day nil)
-    (let ((result (wasabi-chat--render-chunk messages latest-own-id nil)))
-      (setq wasabi-chat--render-day (cdr result)
-            wasabi-chat--render-pending (car result)))
-    (put-text-property start (point) 'read-only t)
+    (setq wasabi-chat--render-latest-own-id latest-own-id)
+    (let ((content-start (point)))
+      (setq wasabi-chat--render-anchor (copy-marker content-start))
+      (set-marker-insertion-type wasabi-chat--render-anchor nil)
+      (wasabi-chat--render-chunk
+       newest latest-own-id
+       (and pending (wasabi-chat--day (car pending))))
+      (put-text-property content-start (point) 'read-only t)
+      (setq wasabi-chat--render-pending pending)
+      (unless pending
+        (set-marker wasabi-chat--render-anchor nil)
+        (setq wasabi-chat--render-anchor nil)))
     (when wasabi-chat--render-pending
-      (wasabi-chat--schedule-render))))
+      (wasabi-chat--schedule-render))
+    start))
 
 (defun wasabi-chat--render-chunk (messages latest-own-id day)
   "Draw up to `wasabi-chat--render-chunk-size' of MESSAGES.
@@ -2438,56 +2447,36 @@ message drawn.  Return (REST . DAY), REST being what is left to draw."
 (defun wasabi-chat--cancel-render ()
   "Stop drawing this chat and forget the messages still waiting."
   (wasabi-chat--cancel-render-timer)
+  (when (markerp wasabi-chat--render-anchor)
+    (set-marker wasabi-chat--render-anchor nil))
   (setq wasabi-chat--render-pending nil
-        wasabi-chat--render-recenter nil))
+        wasabi-chat--render-anchor nil))
 
 (defun wasabi-chat--render-step (&optional schedule)
-  "Draw the next chunk of this chat's messages.
+  "Prepend the next older chunk of this chat's messages.
 With SCHEDULE, arrange for the chunk after it too."
   (when (and (derived-mode-p 'wasabi-chat-mode)
-             wasabi-chat--render-pending)
-    (let* ((in-prompt (and wasabi-chat--prompt-marker
-                           (>= (point) wasabi-chat--prompt-marker)))
-           (point-marker (unless in-prompt (copy-marker (point))))
-           (input-offset (when in-prompt
-                           (- (point) wasabi-chat--input-start-marker)))
-           (saved-input (when wasabi-chat--prompt-marker
-                          (wasabi-chat--get-prompt-input)))
+             wasabi-chat--render-pending
+             (markerp wasabi-chat--render-anchor)
+             (marker-position wasabi-chat--render-anchor))
+    (let* ((chunk-size (max 1 wasabi-chat-render-chunk-size))
+           (newest-first (seq-take wasabi-chat--render-pending chunk-size))
+           (remaining (nthcdr (length newest-first)
+                              wasabi-chat--render-pending))
            (inhibit-read-only t))
-      (when wasabi-chat--prompt-marker
-        (delete-region wasabi-chat--prompt-marker (point-max)))
-      (goto-char (point-max))
-      (let ((start (point))
-            (result (wasabi-chat--render-chunk
-                     wasabi-chat--render-pending
-                     wasabi-chat--render-latest-own-id
-                     wasabi-chat--render-day)))
-        (put-text-property start (point) 'read-only t)
-        (setq wasabi-chat--render-day (cdr result)
-              wasabi-chat--render-pending (car result)))
-      (wasabi-chat--setup-prompt)
-      (when (and saved-input (not (string-empty-p saved-input)))
-        (goto-char (point-max))
-        (insert saved-input))
-      (cond
-       (in-prompt
-        ;; Keep point where it was inside the draft, rather than at its end.
-        (goto-char (min (point-max)
-                        (+ wasabi-chat--input-start-marker
-                           (max 0 (or input-offset 0))))))
-       (point-marker
-        (goto-char point-marker)))
-      (when point-marker
-        (set-marker point-marker nil))
+      (save-excursion
+        (goto-char wasabi-chat--render-anchor)
+        (let ((start (point)))
+          (wasabi-chat--render-chunk
+           (reverse newest-first)
+           wasabi-chat--render-latest-own-id
+           (and remaining (wasabi-chat--day (car remaining))))
+          (put-text-property start (point) 'read-only t)))
+      (setq wasabi-chat--render-pending remaining)
+      (when (null remaining)
+        (set-marker wasabi-chat--render-anchor nil)
+        (setq wasabi-chat--render-anchor nil))
       (wasabi-chat--load-stickers)
-      (when (and (null wasabi-chat--render-pending)
-                 wasabi-chat--render-recenter)
-        (setq wasabi-chat--render-recenter nil)
-        (when (eq (window-buffer (selected-window)) (current-buffer))
-          (recenter (- -1 (min (max 0 scroll-margin)
-                               (truncate (/ (window-body-height) 4.0))))
-                    t))
-        (wasabi-chat--update-header-line))
       (when (and schedule wasabi-chat--render-pending)
         (wasabi-chat--schedule-render)))))
 
@@ -2528,50 +2517,43 @@ Updates :messages list and :max-sender-width in chat state."
          (previous-own-id (wasabi-chat--latest-own-id old-messages)))
     (wasabi-chat--update-chat :max-sender-width new-max-width)
     (wasabi-chat--update-chat :messages updated-messages)
+    (setq wasabi-chat--render-latest-own-id
+          (wasabi-chat--latest-own-id updated-messages))
     ;; Only the latest of what we sent says whether it was read, so the
     ;; one before gives up its line.
     (when (and (map-elt message :from-me)
                previous-own-id
                (not (equal previous-own-id (map-elt message :message-id))))
       (wasabi-chat--rerender-id previous-own-id))
-    (if wasabi-chat--render-pending
-        (progn
-          ;; Do not draw the whole backlog synchronously: queue the live
-          ;; message after it and let the chunk timer reach it.
-          (setcdr (last wasabi-chat--render-pending) (list message))
-          (setq wasabi-chat--render-latest-own-id
-                (wasabi-chat--latest-own-id updated-messages)
-                wasabi-chat--render-recenter t)
-          (unless (timerp wasabi-chat--render-timer)
-            (wasabi-chat--schedule-render))
-          (wasabi-chat--update-header-line))
-      (let ((inhibit-read-only t)
-            (saved-input nil))
-        (when wasabi-chat--prompt-marker
-          ;; Save any user input before deleting the prompt
-          (setq saved-input (wasabi-chat--get-prompt-input))
-          ;; Delete the existing prompt
-          (delete-region wasabi-chat--prompt-marker (point-max)))
+    ;; Live messages go straight to the bottom even while older history
+    ;; is still being prepended above them.
+    (let ((inhibit-read-only t)
+          (saved-input nil))
+      (when wasabi-chat--prompt-marker
+        ;; Save any user input before deleting the prompt
+        (setq saved-input (wasabi-chat--get-prompt-input))
+        ;; Delete the existing prompt
+        (delete-region wasabi-chat--prompt-marker (point-max)))
+      (goto-char (point-max))
+      (let ((start (point)))
+        (when-let ((heading (wasabi-chat--day-heading
+                             message
+                             (wasabi-chat--last-day old-messages))))
+          (insert heading))
+        (insert (wasabi-chat--render message))
+        (put-text-property start (point) 'read-only t)
+        (wasabi-chat--setup-prompt))
+      ;; Restore saved input
+      (when (and saved-input (not (string-empty-p saved-input)))
         (goto-char (point-max))
-        (let ((start (point)))
-          (when-let ((heading (wasabi-chat--day-heading
-                               message
-                               (wasabi-chat--last-day old-messages))))
-            (insert heading))
-          (insert (wasabi-chat--render message))
-          (put-text-property start (point) 'read-only t)
-          (wasabi-chat--setup-prompt))
-        ;; Restore saved input
-        (when (and saved-input (not (string-empty-p saved-input)))
-          (goto-char (point-max))
-          (insert saved-input))
-        ;; Recenter only when this chat is the selected window's buffer.
-        (when (eq (window-buffer (selected-window)) (current-buffer))
-          (recenter (- -1 (min (max 0 scroll-margin)
-                               (truncate (/ (window-body-height) 4.0))))
-                    t))
-        (wasabi-chat--update-header-line)
-        (wasabi-chat--load-stickers)))))
+        (insert saved-input))
+      ;; Recenter only when this chat is the selected window's buffer.
+      (when (eq (window-buffer (selected-window)) (current-buffer))
+        (recenter (- -1 (min (max 0 scroll-margin)
+                             (truncate (/ (window-body-height) 4.0))))
+                  t))
+      (wasabi-chat--update-header-line)
+      (wasabi-chat--load-stickers))))
 
 (cl-defun wasabi-chat--add-reaction (&key target-id emoji sender)
   "Add a reaction to an existing message with TARGET-ID.

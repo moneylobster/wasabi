@@ -424,7 +424,38 @@
         (cons :timestamp "2026-11-01T12:00:00Z")
         (cons :content content)))
 
-(ert-deftest wasabi-chat-test-live-message-waits-for-pending-render ()
+(ert-deftest wasabi-chat-test-opens-at-newest-chunk ()
+  (let ((wasabi-chat-render-chunk-size 1)
+        (wasabi-send-read-receipts nil)
+        (buffer (generate-new-buffer "*wasabi-render-test*")))
+    (unwind-protect
+        (with-current-buffer buffer
+          (wasabi-chat-mode)
+          (setq wasabi-chat--chat
+                (wasabi-chat--make-chat :chat-jid "1@s.whatsapp.net"))
+          (cl-letf (((symbol-function 'wasabi-chat--load-stickers) #'ignore))
+            (wasabi-chat--refresh
+             (list (wasabi-chat-test--render-message "M1" "one")
+                   (wasabi-chat-test--render-message "M2" "two")
+                   (wasabi-chat-test--render-message "M3" "three")))
+            (wasabi-chat--cancel-render-timer)
+            ;; The latest message is there immediately; older ones are
+            ;; prepended afterwards in order.
+            (should (string-match-p "three" (buffer-string)))
+            (should-not (string-match-p "two" (buffer-string)))
+            (should (= (length wasabi-chat--render-pending) 2))
+            (wasabi-chat--render-step)
+            (should (string-match-p "two" (buffer-string)))
+            (should-not (string-match-p "one" (buffer-string)))
+            (should (< (string-match-p "two" (buffer-string))
+                       (string-match-p "three" (buffer-string))))
+            (wasabi-chat--render-step)
+            (should (string-match-p "one" (buffer-string)))
+            (should (< (string-match-p "one" (buffer-string))
+                       (string-match-p "two" (buffer-string))))))
+      (kill-buffer buffer))))
+
+(ert-deftest wasabi-chat-test-live-message-appends-during-history-render ()
   (let ((wasabi-chat-render-chunk-size 1)
         (wasabi-send-read-receipts nil)
         (buffer (generate-new-buffer "*wasabi-render-test*")))
@@ -438,16 +469,17 @@
              (list (wasabi-chat-test--render-message "M1" "one")
                    (wasabi-chat-test--render-message "M2" "two")))
             (wasabi-chat--cancel-render-timer)
-            (let ((before (buffer-string)))
-              (wasabi-chat--append-message
-               (wasabi-chat-test--render-message "M3" "three"))
-              ;; The backlog is not flushed synchronously; the new message
-              ;; waits its turn behind the one still pending.
-              (should (equal before (buffer-string)))
-              (should (= (length wasabi-chat--render-pending) 2))
-              (wasabi-chat--render-step)
-              (wasabi-chat--render-step)
-              (should (string-match-p "three" (buffer-string))))))
+            (wasabi-chat--append-message
+             (wasabi-chat-test--render-message "M3" "three"))
+            ;; Live message lands at the bottom while older history waits.
+            (should (string-match-p "three" (buffer-string)))
+            (should (= (length wasabi-chat--render-pending) 1))
+            (wasabi-chat--render-step)
+            (should (string-match-p "one" (buffer-string)))
+            (should (< (string-match-p "one" (buffer-string))
+                       (string-match-p "two" (buffer-string))))
+            (should (< (string-match-p "two" (buffer-string))
+                       (string-match-p "three" (buffer-string))))))
       (kill-buffer buffer))))
 
 (ert-deftest wasabi-chat-test-render-step-keeps-cursor-in-draft ()
