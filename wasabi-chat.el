@@ -2526,27 +2526,36 @@ Updates :messages list and :max-sender-width in chat state."
                (not (equal previous-own-id (map-elt message :message-id))))
       (wasabi-chat--rerender-id previous-own-id))
     ;; Live messages go straight to the bottom even while older history
-    ;; is still being prepended above them.
-    (let ((inhibit-read-only t)
-          (saved-input nil))
-      (when wasabi-chat--prompt-marker
-        ;; Save any user input before deleting the prompt
-        (setq saved-input (wasabi-chat--get-prompt-input))
-        ;; Delete the existing prompt
-        (delete-region wasabi-chat--prompt-marker (point-max)))
-      (goto-char (point-max))
-      (let ((start (point)))
-        (when-let ((heading (wasabi-chat--day-heading
-                             message
-                             (wasabi-chat--last-day old-messages))))
-          (insert heading))
-        (insert (wasabi-chat--render message))
-        (put-text-property start (point) 'read-only t)
+    ;; is still being prepended above them.  Insert before the existing
+    ;; prompt rather than deleting and rebuilding it: other windows
+    ;; showing this chat keep their point markers in the draft instead of
+    ;; collapsing onto the newly inserted message.
+    (let* ((inhibit-read-only t)
+           (in-input (wasabi-chat--in-input-area-p))
+           (input-offset (when in-input
+                           (- (point) wasabi-chat--input-start-marker)))
+           (on-prompt (and wasabi-chat--prompt-marker
+                           (<= wasabi-chat--prompt-marker (point)
+                               wasabi-chat--input-start-marker))))
+      (save-excursion
+        (goto-char (or wasabi-chat--prompt-marker (point-max)))
+        (let ((start (point)))
+          (when-let ((heading (wasabi-chat--day-heading
+                               message
+                               (wasabi-chat--last-day old-messages))))
+            (insert heading))
+          (insert (wasabi-chat--render message))
+          (put-text-property start (point) 'read-only t)))
+      (unless wasabi-chat--prompt-marker
         (wasabi-chat--setup-prompt))
-      ;; Restore saved input
-      (when (and saved-input (not (string-empty-p saved-input)))
-        (goto-char (point-max))
-        (insert saved-input))
+      (cond
+       (in-input
+        ;; Keep point at the same place inside the draft (or at its end).
+        (goto-char (min (point-max)
+                        (+ wasabi-chat--input-start-marker
+                           (max 0 (or input-offset 0))))))
+       (on-prompt
+        (goto-char wasabi-chat--prompt-marker)))
       ;; Recenter only when this chat is the selected window's buffer.
       (when (eq (window-buffer (selected-window)) (current-buffer))
         (recenter (- -1 (min (max 0 scroll-margin)

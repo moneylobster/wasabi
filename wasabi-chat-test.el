@@ -506,6 +506,65 @@
               (should (equal (wasabi-chat--get-prompt-input) "draft")))))
       (kill-buffer buffer))))
 
+(ert-deftest wasabi-chat-test-append-message-keeps-draft-cursor ()
+  (let ((wasabi-send-read-receipts nil)
+        (buffer (generate-new-buffer "*wasabi-cursor-test*")))
+    (unwind-protect
+        (with-current-buffer buffer
+          (wasabi-chat-mode)
+          (setq wasabi-chat--chat
+                (wasabi-chat--make-chat :chat-jid "1@s.whatsapp.net"))
+          (cl-letf (((symbol-function 'wasabi-chat--load-stickers) #'ignore))
+            (wasabi-chat--refresh
+             (list (wasabi-chat-test--render-message "M1" "one")))
+            (goto-char (point-max))
+            (insert "draft")
+            (goto-char (- (point-max) 2))
+            (let ((offset (- (point) wasabi-chat--input-start-marker)))
+              (wasabi-chat--append-message
+               (wasabi-chat-test--render-message "M2" "two"))
+              (should (= (- (point) wasabi-chat--input-start-marker) offset))
+              (should (equal (wasabi-chat--get-prompt-input) "draft")))))
+      (kill-buffer buffer))))
+
+(ert-deftest wasabi-chat-test-append-message-keeps-other-window-point ()
+  ;; A window showing the chat but not selected must not have its point
+  ;; collapse onto the newly inserted message.
+  (let ((wasabi-send-read-receipts nil)
+        (chat (generate-new-buffer "*wasabi-cursor-chat*"))
+        (other (generate-new-buffer "*wasabi-cursor-other*"))
+        (w1 (selected-window))
+        (w2 nil))
+    (unwind-protect
+        (progn
+          (setq w2 (split-window w1))
+          (let ((old-buffer (window-buffer w1)))
+            (unwind-protect
+                (progn
+                  (set-window-buffer w1 chat)
+                  (set-window-buffer w2 other)
+                  (with-current-buffer chat
+                    (wasabi-chat-mode)
+                    (setq wasabi-chat--chat
+                          (wasabi-chat--make-chat :chat-jid "1@s.whatsapp.net"))
+                    (cl-letf (((symbol-function 'wasabi-chat--load-stickers) #'ignore))
+                      (wasabi-chat--refresh
+                       (list (wasabi-chat-test--render-message "M1" "one")))
+                      (goto-char (point-max))
+                      (insert "draft")
+                      (set-window-point w1 (point))
+                      (select-window w2)
+                      (with-current-buffer chat
+                        (wasabi-chat--append-message
+                         (wasabi-chat-test--render-message "M2" "two"))
+                        (should (= (window-point w1) (point-max)))
+                        (should (equal (wasabi-chat--get-prompt-input) "draft"))))))
+              (select-window w1)
+              (set-window-buffer w1 old-buffer))))
+      (when (window-live-p w2) (delete-window w2))
+      (kill-buffer chat)
+      (kill-buffer other))))
+
 ;;; Image type detection
 
 (ert-deftest wasabi-chat-test-image-type-from-data ()
