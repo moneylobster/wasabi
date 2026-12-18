@@ -282,6 +282,68 @@
   ;; One not known at all says what it is.
   (should (equal (wasabi-chat--parse-content '((somethingElse . t))) "[somethingElse]")))
 
+(ert-deftest wasabi-chat-test-conditional-reveal-placeholder ()
+  (should (equal (wasabi-chat--parse-content
+                  '((conditionalRevealMessage
+                     . ((conditionalRevealMessageType . 1)
+                        (encIV . "iv")
+                        (encPayload . "payload")
+                        (revealKeyID . "rkid")))))
+                 "[scheduled message]")))
+
+(ert-deftest wasabi-chat-test-revealed-message-replaces-placeholder ()
+  (let ((wasabi-send-read-receipts nil)
+        (buffer (generate-new-buffer "*wasabi-reveal-test*"))
+        (placeholder (wasabi-chat-test--render-message
+                      "S1" "[scheduled message]"))
+        (revealed (wasabi-chat-test--render-message "S1" "surprise!")))
+    (unwind-protect
+        (with-current-buffer buffer
+          (wasabi-chat-mode)
+          (setq wasabi-chat--chat
+                (wasabi-chat--make-chat :chat-jid "1@s.whatsapp.net"))
+          (cl-letf (((symbol-function 'wasabi-chat--load-stickers) #'ignore))
+            (wasabi-chat--refresh (list placeholder))
+            (wasabi-chat--upsert-message revealed)
+            (should (= (length (map-elt wasabi-chat--chat :messages)) 1))
+            (should (equal (map-elt (car (map-elt wasabi-chat--chat :messages))
+                                    :content)
+                           "surprise!"))
+            (should (string-match-p "surprise!" (buffer-string)))
+            (should-not (string-match-p "\\[scheduled message\\]"
+                                        (buffer-string)))))
+      (kill-buffer buffer))))
+
+(ert-deftest wasabi-chat-test-revealed-message-moves-to-scheduled-time ()
+  (let* ((wasabi-send-read-receipts nil)
+         (buffer (generate-new-buffer "*wasabi-reveal-test*"))
+         (placeholder (let ((message (wasabi-chat-test--render-message
+                                      "S1" "[scheduled message]")))
+                        (map-put! message :timestamp "2026-11-01T10:00:00Z")
+                        message))
+         (other (let ((message (wasabi-chat-test--render-message
+                                "M2" "between")))
+                  (map-put! message :timestamp "2026-11-01T11:00:00Z")
+                  message))
+         (revealed (let ((message (wasabi-chat-test--render-message
+                                   "S1" "late")))
+                     (map-put! message :timestamp "2026-11-01T12:00:00Z")
+                     message)))
+    (unwind-protect
+        (with-current-buffer buffer
+          (wasabi-chat-mode)
+          (setq wasabi-chat--chat
+                (wasabi-chat--make-chat :chat-jid "1@s.whatsapp.net"))
+          (cl-letf (((symbol-function 'wasabi-chat--load-stickers) #'ignore))
+            (wasabi-chat--refresh (list placeholder other))
+            (wasabi-chat--upsert-message revealed)
+            (should (equal (mapcar (lambda (m) (map-elt m :message-id))
+                                   (map-elt wasabi-chat--chat :messages))
+                           '("M2" "S1")))
+            (should (< (string-match-p "between" (buffer-string))
+                       (string-match-p "late" (buffer-string))))))
+      (kill-buffer buffer))))
+
 (ert-deftest wasabi-chat-test-bad-thumbnail-falls-back-to-text ()
   ;; A corrupt thumbnail, or one that cannot be rendered without a
   ;; display, must not stop the whole chat history from parsing.

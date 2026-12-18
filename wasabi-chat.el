@@ -281,6 +281,10 @@ A type not known here at all is named, so it can be told apart."
                (when-let ((caption (funcall text (map-elt body 'caption))))
                  (concat "\n" caption))))
       ('stickerPackMessage (funcall labelled "sticker pack" (map-elt body 'name)))
+      ;; A scheduled message reaches us early as an encrypted placeholder;
+      ;; once its reveal key arrives it is replaced by the real message
+      ;; under the same ID.
+      ('conditionalRevealMessage "[scheduled message]")
       ('templateMessage
        (funcall labelled "business message"
                 (or (map-nested-elt body '(hydratedTemplate hydratedContentText))
@@ -2599,6 +2603,64 @@ gets none, and is taken to belong to the day it is shown in."
 (defun wasabi-chat--last-day (messages)
   "Return the day of the last dated message in MESSAGES, or nil."
   (seq-some #'wasabi-chat--day (reverse messages)))
+
+(defun wasabi-chat--redraw-preserving-input (messages)
+  "Redraw this chat with MESSAGES, keeping any prompt input and point."
+  (let* ((in-input (wasabi-chat--in-input-area-p))
+         (input-offset (when in-input
+                         (- (point) wasabi-chat--input-start-marker)))
+         (saved-input (wasabi-chat--get-prompt-input)))
+    (wasabi-chat--refresh messages)
+    (when (and saved-input (not (string-empty-p saved-input)))
+      (goto-char (point-max))
+      (insert saved-input))
+    (when in-input
+      (goto-char (min (point-max)
+                      (+ wasabi-chat--input-start-marker
+                         (max 0 (or input-offset 0))))))))
+
+(defun wasabi-chat--upsert-message (message)
+  "Add MESSAGE, or replace an earlier copy with the same :message-id.
+
+A scheduled message first arrives as an encrypted placeholder; when it
+is revealed it arrives again under the same ID with its real content
+and usually its scheduled time."
+  (unless (derived-mode-p 'wasabi-chat-mode)
+    (error "Not in a chat buffer"))
+  (let* ((id (map-elt message :message-id))
+         (messages (map-elt wasabi-chat--chat :messages))
+         (existing (and id
+                        (seq-find (lambda (item)
+                                    (equal (map-elt item :message-id) id))
+                                  messages))))
+    (if (not existing)
+        (wasabi-chat--append-message message)
+      ;; Keep anything already known about the message (reactions,
+      ;; receipt line) that the fresh copy does not carry.
+      (let* ((merged (append message
+                             (seq-remove (lambda (cell)
+                                           (assq (car cell) message))
+                                         existing)))
+             (old-time (wasabi-chat--message-time existing))
+             (new-time (wasabi-chat--message-time merged))
+             (time-changed (not (equal old-time new-time)))
+             (updated (mapcar (lambda (item)
+                                (if (eq item existing) merged item))
+                              messages))
+             (updated (if time-changed
+                          (sort updated #'wasabi-chat--message-older-p)
+                        updated)))
+        (wasabi-chat--update-chat :messages updated)
+        (wasabi-chat--update-chat
+         :max-sender-width (wasabi-chat--calculate-max-sender-width updated))
+        (setq wasabi-chat--render-latest-own-id
+              (wasabi-chat--latest-own-id updated))
+        (if time-changed
+            (wasabi-chat--redraw-preserving-input updated)
+          (progn
+            (wasabi-chat--rerender-message merged)
+            (wasabi-chat--load-stickers)))
+        (wasabi-chat--update-header-line)))))
 
 (defun wasabi-chat--append-message (message)
   "Append a single internal MESSAGE to current chat buffer.

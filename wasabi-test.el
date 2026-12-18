@@ -511,6 +511,15 @@
                            (wasabi--dedupe-messages messages))
                    '("A" "B")))))
 
+(ert-deftest wasabi-test-dedupe-messages-prefers-revealed-scheduled ()
+  (let* ((placeholder '((message_id . "S")
+                        (data_json . "{\"Message\":{\"conditionalRevealMessage\":{\"revealKeyID\":\"rk\"}}}")))
+         (revealed '((message_id . "S")
+                     (data_json . "{\"Message\":{\"conversation\":\"hello\"}}")))
+         (kept (wasabi--dedupe-messages (list placeholder revealed))))
+    (should (= (length kept) 1))
+    (should (eq (car kept) revealed))))
+
 (ert-deftest wasabi-test-dedupe-messages-keeps-unidentified ()
   ;; No message_id is no reason to drop a message.
   (let ((messages (list '((text_content . "one"))

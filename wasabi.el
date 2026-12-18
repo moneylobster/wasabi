@@ -1133,17 +1133,35 @@ under two JIDs should not wait for one query before asking the other."
                        (when (<= (cl-decf remaining) 0)
                          (funcall on-complete messages))))))))
 
-(defun wasabi--dedupe-messages (p-messages)
-  "Drop P-MESSAGES that repeat a message_id, keeping the first seen.
+(defun wasabi--conditional-reveal-row-p (p-message)
+  "Return non-nil when P-MESSAGE is an unrevealed scheduled message."
+  (let ((data-json (map-elt p-message 'data_json)))
+    (or (and (stringp data-json)
+             (string-match-p "\"conditionalRevealMessage\"" data-json))
+        (map-elt p-message 'conditionalRevealMessage)
+        (map-elt (map-elt p-message 'Message) 'conditionalRevealMessage))))
 
-Gathering a chat from several JIDs can turn up the same message twice."
+(defun wasabi--dedupe-messages (p-messages)
+  "Drop P-MESSAGES that repeat a message_id.
+
+Gathering a chat from several JIDs can turn up the same message twice.
+When one copy is a revealed scheduled message and another is still the
+encrypted placeholder, keep the revealed copy."
   (let ((seen (make-hash-table :test 'equal))
         (kept '()))
     (dolist (p-message (append p-messages nil))
-      (let ((id (map-elt p-message 'message_id)))
-        (unless (and id (gethash id seen))
-          (when id (puthash id t seen))
-          (push p-message kept))))
+      (let* ((id (map-elt p-message 'message_id))
+             (cell (and id (gethash id seen))))
+        (cond
+         ((null id)
+          (push p-message kept))
+         ((null cell)
+          (let ((new-cell (cons p-message kept)))
+            (puthash id new-cell seen)
+            (setq kept new-cell)))
+         ((and (wasabi--conditional-reveal-row-p (car cell))
+               (not (wasabi--conditional-reveal-row-p p-message)))
+          (setcar cell p-message)))))
     (nreverse kept)))
 
 (cl-defun wasabi--send-contacts-request (&key on-finished on-failure)
@@ -1818,7 +1836,7 @@ Calls ON-FAILURE with error if download fails."
                                               :target-id (map-elt parsed :target-id)
                                               :emoji (map-elt parsed :emoji)
                                               :sender (map-elt parsed :sender-name))
-                                           (wasabi-chat--append-message parsed)))))))))
+                                           (wasabi-chat--upsert-message parsed)))))))))
                             ((equal (map-elt notification 'method) "HistorySync")
                              (wasabi--log "HistorySync received")
                              ;; Batches keep arriving for a while; each one
