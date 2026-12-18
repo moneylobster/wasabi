@@ -157,6 +157,26 @@
         (should (eq (car (get-text-property (car (nth 1 regions)) 'display)) 'image))
         (should-not (get-text-property (car (nth 2 regions)) 'display))))))
 
+(ert-deftest wasabi-chat-test-load-stickers-skips-already-drawn ()
+  ;; Re-decoding every cached sticker on each incoming message made
+  ;; sending crawl in chats with lots of stickers.
+  (let ((wasabi-chat--stickers-fetching (make-hash-table :test 'equal))
+        (wasabi (generate-new-buffer "*Wasabi*"))
+        (drawn 0))
+    (unwind-protect
+        (with-temp-buffer
+          (insert (propertize "[sticker]"
+                              'sticker-url "https://example.com/s"
+                              'sticker-file-sha256 "already-drawn"
+                              'sticker-mimetype "image/png"
+                              'display '(image :type png :data "x")))
+          (cl-letf (((symbol-function 'wasabi-chat--show-sticker)
+                     (lambda (&rest _) (setq drawn (1+ drawn))))
+                    ((symbol-function 'wasabi-chat--animate-stickers) #'ignore))
+            (wasabi-chat--load-stickers)
+            (should (= drawn 0))))
+      (when (buffer-live-p wasabi) (kill-buffer wasabi)))))
+
 (ert-deftest wasabi-chat-test-sticker-download-draws-in-every-open-chat ()
   (let* ((wasabi-send-read-receipts nil)
          (wasabi-data-dir (wasabi-test--temp-dir))

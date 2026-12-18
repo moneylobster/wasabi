@@ -46,6 +46,11 @@
 (declare-function wasabi--contacts-table "wasabi")
 (declare-function wasabi--write-data-file "wasabi")
 (declare-function wasabi--send-chat-history-request "wasabi")
+(declare-function wasabi--send-response-timestamp "wasabi")
+(declare-function wasabi--parse-scheduled-time "wasabi")
+(declare-function wasabi--schedule-message "wasabi")
+(declare-function wasabi--cancel-scheduled-message "wasabi")
+(declare-function wasabi--scheduled-for-chat "wasabi")
 (defvar wasabi-video-player-function)
 (declare-function wasabi--send-chat-send-text-request "wasabi")
 (declare-function wasabi--send-chat-send-image-request "wasabi")
@@ -149,6 +154,8 @@ a chunk at a time leaves it answering while the rest are drawn."
   "p" #'wasabi-chat-previous-message
   "g" #'wasabi-chat-refresh
   "RET" #'wasabi-chat-send-input
+  "C-c C-t" #'wasabi-chat-send-timed
+  "C-c C-x" #'wasabi-chat-cancel-timed
   "C-c C-a" #'wasabi-chat-attach
   "C-a" #'wasabi-chat-beginning-of-line
   "TAB" #'wasabi-chat-next-actionable
@@ -1455,6 +1462,9 @@ Unlike a refresh, this leaves whatever is being typed alone."
 Shows different bindings depending on whether point is in input area."
   (let* ((in-input-area (wasabi-chat--in-input-area-p))
          (has-actionables (wasabi-chat--has-actionable-items-p))
+         (scheduled (when-let ((jid (and wasabi-chat--chat
+                                         (map-elt wasabi-chat--chat :chat-jid))))
+                      (wasabi--scheduled-for-chat jid)))
          (title (or (map-elt wasabi-chat--chat :contact-name)
                     (map-elt wasabi-chat--chat :chat-jid))))
     (setq header-line-format
@@ -1467,6 +1477,17 @@ Shows different bindings depending on whether point is in input area."
              (concat
               " "
               (propertize title 'face 'font-lock-doc-face) " "))
+           (when scheduled
+             (concat
+              (propertize
+               (format "%d timed (%s) "
+                       (length scheduled)
+                       (format-time-string
+                        "%b %-d %H:%M"
+                        (seconds-to-time (map-elt (car scheduled) :send-at))))
+               'face 'warning)
+              (wasabi-chat--get-binding-string #'wasabi-chat-cancel-timed)
+              " cancel "))
            (when-let ((reply (map-elt wasabi-chat--chat :reply-to)))
              (concat (propertize (format "replying to %s: %s"
                                          (if (map-elt reply :from-me)
@@ -1490,13 +1511,17 @@ Shows different bindings depending on whether point is in input area."
                     (wasabi-chat--get-binding-string #'wasabi-chat-send-input)
                     " to send message "
                     (wasabi-chat--get-binding-string #'wasabi-chat-reply)
-                    " reply")
+                    " reply "
+                    (wasabi-chat--get-binding-string #'wasabi-chat-send-timed)
+                    " timed")
                  ;; No actionables
                  (concat
                   (wasabi-chat--get-binding-string #'wasabi-chat-send-input)
                   " to send message "
                   (wasabi-chat--get-binding-string #'wasabi-chat-reply)
-                  " reply"))
+                  " reply "
+                  (wasabi-chat--get-binding-string #'wasabi-chat-send-timed)
+                  " timed"))
              ;; Outside input area
              (concat
               (when has-actionables
@@ -1581,9 +1606,17 @@ Shows different bindings depending on whether point is in input area."
       (self-insert-command 1)
     (quit-restore-window (get-buffer-window (current-buffer)) 'kill)))
 
-(defun wasabi-chat-send-input ()
-  "Send the current input as a message."
-  (interactive)
+(defun wasabi-chat-send-input (&optional timed)
+  "Send the current input as a message.
+With prefix argument TIMED, schedule it instead; see
+`wasabi-chat-send-timed'."
+  (interactive "P")
+  (if timed
+      (wasabi-chat-send-timed)
+    (wasabi-chat--send-input-now)))
+
+(defun wasabi-chat--send-input-now ()
+  "Send the current input as a message immediately."
   (unless (wasabi-chat--in-input-area-p)
     (user-error "Press RET after > prompt to send a message"))
   (when (string-empty-p (string-trim (wasabi-chat--get-prompt-input)))
@@ -1626,13 +1659,8 @@ Shows different bindings depending on whether point is in input area."
                      (message "Sent")
                      ;; Response Timestamp is usually a Unix timestamp
                      ;; (integer); tolerate a string or a missing one.
-                     (let* ((stamp (map-elt response 'Timestamp))
-                            (timestamp-str
-                             (cond ((numberp stamp)
-                                    (format-time-string "%Y-%m-%dT%H:%M:%S%z" stamp))
-                                   ((and (stringp stamp) (not (string-empty-p stamp)))
-                                    stamp)
-                                   (t (format-time-string "%Y-%m-%dT%H:%M:%S%z"))))
+                     (let* ((timestamp-str
+                             (wasabi--send-response-timestamp response))
                             (message `((:sender-name . "Me")
                                        (:timestamp . ,timestamp-str)
                                        (:content . ,text)
@@ -1659,6 +1687,75 @@ Shows different bindings depending on whether point is in input area."
                                                   (truncate (/ (window-body-height) 4.0))))
                                        t))))))))))
 
+(defun wasabi-chat-send-timed ()
+  "Schedule the current prompt input to be sent at a later time.
+
+Prompts for a time: either +N(s|m|h|d), HH:MM (later today or
+tomorrow), or YYYY-MM-DD HH:MM[:SS].  Scheduled text is kept in
+`scheduled-messages.eld' in `wasabi-data-dir' and sent while Emacs is
+running with a connected Wasabi session."
+  (interactive)
+  (unless (wasabi-chat--in-input-area-p)
+    (user-error "Press C-c C-t after > prompt to schedule a message"))
+  (when (string-empty-p (string-trim (wasabi-chat--get-prompt-input)))
+    (user-error "Nothing to send"))
+  (unless wasabi-chat--chat
+    (error "No chat information available"))
+  (unless (map-elt wasabi-chat--chat :chat-jid)
+    (error "No chat JID available"))
+  (let* ((text (string-trim (wasabi-chat--get-prompt-input)))
+         (chat-jid (map-elt wasabi-chat--chat :chat-jid))
+         (chat-name (or (map-elt wasabi-chat--chat :contact-name)
+                        chat-jid))
+         (reply-to (map-elt wasabi-chat--chat :reply-to))
+         (reply-quote (when reply-to
+                        (list (cons :id (map-elt reply-to :message-id))
+                              (cons :participant
+                                    (wasabi-chat--reply-participant reply-to))
+                              (cons :text
+                                    (wasabi-chat--message-summary reply-to)))))
+         (when-str (read-string
+                    "Send at (YYYY-MM-DD HH:MM, HH:MM, or +30m): "))
+         (send-at (wasabi--parse-scheduled-time when-str)))
+    (wasabi--schedule-message
+     :chat-jid chat-jid
+     :chat-name chat-name
+     :body text
+     :send-at send-at
+     :reply-quote reply-quote)
+    (wasabi-chat--clear-prompt-input)
+    (when reply-to
+      (wasabi-chat--update-chat :reply-to nil))
+    (wasabi-chat--update-header-line)
+    (message "Scheduled for %s"
+             (format-time-string "%Y-%m-%d %H:%M" send-at))))
+
+(defun wasabi-chat-cancel-timed ()
+  "Cancel a scheduled message for this chat."
+  (interactive)
+  (let* ((chat-jid (and wasabi-chat--chat
+                        (map-elt wasabi-chat--chat :chat-jid)))
+         (scheduled (wasabi--scheduled-for-chat chat-jid)))
+    (unless scheduled
+      (user-error "No timed messages scheduled for this chat"))
+    (let* ((choices
+            (mapcar
+             (lambda (entry)
+               (cons (format "%s — %s"
+                             (format-time-string
+                              "%Y-%m-%d %H:%M"
+                              (seconds-to-time (map-elt entry :send-at)))
+                             (truncate-string-to-width
+                              (map-elt entry :body) 50 nil nil "…"))
+                     (map-elt entry :id)))
+             scheduled))
+           (choice (completing-read "Cancel timed message: "
+                                    choices nil t))
+           (id (cdr (assoc choice choices))))
+      (wasabi--cancel-scheduled-message id)
+      (wasabi-chat--update-header-line)
+      (message "Cancelled timed message"))))
+
 ;;; What sending does to the chats list
 
 (defun wasabi-chat--note-sent (chat-jid timestamp)
@@ -1671,7 +1768,9 @@ The index is fetched again too, for a chat this is the first message of."
   (when-let ((buffer (get-buffer "*Wasabi*")))
     (with-current-buffer buffer
       (when (and (derived-mode-p 'wasabi-mode) wasabi--state)
-        (wasabi--save-jid-aliases)
+        ;; Do not make sending wait on an atomic rewrite of ~50 KB of
+        ;; aliases; the idle/kill hooks persist it shortly.
+        (wasabi--save-jid-aliases-soon)
         (wasabi--reparse-chat-index)
         (ignore-errors (wasabi--send-chat-index-request))))))
 
@@ -2979,34 +3078,41 @@ Stickers usually arrive without a preview, and a sticker is the message
 rather than an attachment to it, so they are fetched as soon as the chat
 is on screen instead of waiting to be asked for."
   (when (get-buffer "*Wasabi*")
-    (let ((pending (make-hash-table :test 'equal)))
+    (let ((pending (make-hash-table :test 'equal))
+          (drawn (make-hash-table :test 'equal)))
       (dolist (region (wasabi-chat--sticker-regions))
         (let* ((position (car region))
                (file-sha256 (get-text-property position 'sticker-file-sha256))
                (mimetype (get-text-property position 'sticker-mimetype))
                (url (get-text-property position 'sticker-url))
                (cache-file (wasabi-chat--sticker-cache-file file-sha256 mimetype)))
-          (when cache-file
-            (cond
-             ;; The file is the truth: a cached sticker is drawn now even
-             ;; if another chat fetched it while this one was waiting.
-             ((file-exists-p cache-file)
-              (wasabi-chat--show-sticker file-sha256 cache-file))
-             ((and url
-                   (not (gethash file-sha256 pending))
-                   (not (gethash file-sha256 wasabi-chat--stickers-fetching)))
-              (puthash file-sha256 t pending)
-              (puthash file-sha256 t wasabi-chat--stickers-fetching)
-              (wasabi-chat--fetch-sticker
-               :file-sha256 file-sha256
-               :cache-file cache-file
-               :url url
-               :direct-path (get-text-property position 'sticker-direct-path)
-               :media-key (get-text-property position 'sticker-media-key)
-               :mimetype mimetype
-               :file-enc-sha256 (get-text-property position
-                                                   'sticker-file-enc-sha256)
-               :file-length (get-text-property position 'sticker-file-length)))))))
+          ;; Already drawn (by parse or a previous load): decoding every
+          ;; cached sticker again on each message made sending crawl in
+          ;; chats with lots of stickers.
+          (unless (eq (car-safe (get-text-property position 'display)) 'image)
+            (when cache-file
+              (cond
+               ;; The file is the truth: a cached sticker is drawn now even
+               ;; if another chat fetched it while this one was waiting.
+               ((file-exists-p cache-file)
+                (unless (gethash file-sha256 drawn)
+                  (puthash file-sha256 t drawn)
+                  (wasabi-chat--show-sticker file-sha256 cache-file)))
+               ((and url
+                     (not (gethash file-sha256 pending))
+                     (not (gethash file-sha256 wasabi-chat--stickers-fetching)))
+                (puthash file-sha256 t pending)
+                (puthash file-sha256 t wasabi-chat--stickers-fetching)
+                (wasabi-chat--fetch-sticker
+                 :file-sha256 file-sha256
+                 :cache-file cache-file
+                 :url url
+                 :direct-path (get-text-property position 'sticker-direct-path)
+                 :media-key (get-text-property position 'sticker-media-key)
+                 :mimetype mimetype
+                 :file-enc-sha256 (get-text-property position
+                                                     'sticker-file-enc-sha256)
+                 :file-length (get-text-property position 'sticker-file-length))))))))
       ;; Those already cached were drawn as the chat was.
       (wasabi-chat--animate-stickers))))
 

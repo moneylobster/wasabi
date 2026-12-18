@@ -246,6 +246,27 @@ wuzapi's message rows record anything but when they were written.")
 (defvar wasabi--index-refresh-timer nil
   "Timer fetching the chat index once messages stop arriving.")
 
+(defvar wasabi--scheduled-messages nil
+  "Outgoing text messages waiting to be sent at a later time.
+
+Each entry is an alist with :id, :chat-jid, :chat-name, :body, :send-at
+(float time), :reply-quote and :attempts.")
+
+(defvar wasabi--scheduled-loaded nil
+  "Non-nil once `wasabi--scheduled-messages' has been read from disk.")
+
+(defvar wasabi--scheduled-timers (make-hash-table :test 'equal)
+  "Timers waiting to send scheduled messages, keyed by entry id.")
+
+(defvar wasabi--scheduled-retry-delay 60
+  "Seconds to wait before retrying a scheduled message that failed to send.")
+
+(defvar wasabi--scheduled-max-attempts 3
+  "How many times to try sending a scheduled message before giving up.")
+
+(defvar wasabi--scheduled-wait-delay 5
+  "Seconds between attempts while no WhatsApp session is ready.")
+
 (defun wasabi--jid-string (jid)
   "Return JID as a non-empty string, or nil.
 
@@ -1236,6 +1257,273 @@ Calls ON-FAILURE with error if sending fails."
                                     (lambda (error)
                                       (message "Failed to send message: %s" (or (map-elt error 'message) "unknown"))))))
 
+(defun wasabi--send-response-timestamp (response)
+  "Return an ISO-like timestamp string for send RESPONSE."
+  (let ((stamp (map-elt response 'Timestamp)))
+    (cond
+     ((numberp stamp)
+      (format-time-string "%Y-%m-%dT%H:%M:%S%z" stamp))
+     ((and (stringp stamp) (not (string-empty-p stamp)))
+      stamp)
+     (t (format-time-string "%Y-%m-%dT%H:%M:%S%z")))))
+
+(defun wasabi--scheduled-messages-file ()
+  "Return the file persisting scheduled outgoing messages."
+  (expand-file-name "scheduled-messages.eld" (wasabi-data-dir)))
+
+(defun wasabi--scheduled-entry-valid-p (entry)
+  "Return non-nil when ENTRY is a usable scheduled message."
+  (and (listp entry)
+       (stringp (map-elt entry :id))
+       (stringp (map-elt entry :chat-jid))
+       (stringp (map-elt entry :body))
+       (numberp (map-elt entry :send-at))))
+
+(defun wasabi--save-scheduled-messages ()
+  "Persist scheduled outgoing messages to disk."
+  (let ((messages wasabi--scheduled-messages))
+    (wasabi--write-data-file
+     (wasabi--scheduled-messages-file)
+     (lambda ()
+       (let ((print-length nil)
+             (print-level nil))
+         (prin1 messages (current-buffer)))))))
+
+(defun wasabi--load-scheduled-messages ()
+  "Read scheduled outgoing messages from disk."
+  (setq wasabi--scheduled-loaded t)
+  (let ((file (wasabi--scheduled-messages-file))
+        (messages '()))
+    (when (file-exists-p file)
+      (condition-case err
+          (with-temp-buffer
+            (insert-file-contents file)
+            (let ((data (read (current-buffer))))
+              (setq messages
+                    (and (listp data)
+                         (seq-filter #'wasabi--scheduled-entry-valid-p data)))))
+        (error
+         (wasabi--log "Couldn't read scheduled messages: %s"
+                      (error-message-string err)))))
+    (setq wasabi--scheduled-messages messages)))
+
+(defun wasabi--cancel-scheduled-timer (id)
+  "Cancel the timer for scheduled message ID."
+  (when-let ((timer (gethash id wasabi--scheduled-timers)))
+    (when (timerp timer)
+      (cancel-timer timer)))
+  (remhash id wasabi--scheduled-timers))
+
+(defun wasabi--cancel-scheduled-timers ()
+  "Cancel all scheduled-message timers."
+  (maphash (lambda (_id timer)
+             (when (timerp timer)
+               (cancel-timer timer)))
+           wasabi--scheduled-timers)
+  (clrhash wasabi--scheduled-timers))
+
+(defun wasabi--arm-scheduled-message (entry &optional delay)
+  "Arrange to send scheduled message ENTRY after DELAY seconds.
+Without DELAY, wait until its :send-at time."
+  (let* ((id (map-elt entry :id))
+         (send-at (map-elt entry :send-at))
+         (wait (or delay (max 0 (- send-at (float-time))))))
+    (wasabi--cancel-scheduled-timer id)
+    (puthash id
+             (run-at-time wait nil #'wasabi--scheduled-message-due id)
+             wasabi--scheduled-timers)))
+
+(defun wasabi--arm-scheduled-messages ()
+  "Arm timers for every loaded scheduled message."
+  (wasabi--cancel-scheduled-timers)
+  (dolist (entry wasabi--scheduled-messages)
+    (wasabi--arm-scheduled-message entry)))
+
+(defun wasabi--scheduled-message-by-id (id)
+  "Return the scheduled message entry with ID, or nil."
+  (seq-find (lambda (entry) (equal (map-elt entry :id) id))
+            wasabi--scheduled-messages))
+
+(defun wasabi--scheduled-for-chat (chat-jid)
+  "Return scheduled messages for CHAT-JID, earliest first."
+  (when chat-jid
+    (sort (seq-filter (lambda (entry)
+                        (wasabi--same-chat-p (map-elt entry :chat-jid) chat-jid))
+                      wasabi--scheduled-messages)
+          (lambda (a b)
+            (< (map-elt a :send-at) (map-elt b :send-at))))))
+
+(defun wasabi--replace-scheduled-message (entry)
+  "Replace the stored scheduled message having ENTRY's :id with ENTRY."
+  (let ((id (map-elt entry :id)))
+    (setq wasabi--scheduled-messages
+          (mapcar (lambda (item)
+                    (if (equal (map-elt item :id) id) entry item))
+                  wasabi--scheduled-messages))))
+
+(defun wasabi--remove-scheduled-message (id)
+  "Forget the scheduled message with ID and cancel its timer."
+  (wasabi--cancel-scheduled-timer id)
+  (setq wasabi--scheduled-messages
+        (seq-remove (lambda (entry) (equal (map-elt entry :id) id))
+                    wasabi--scheduled-messages)))
+
+(defun wasabi--session-ready-p ()
+  "Return non-nil when the main Wasabi session is connected and ready."
+  (when-let ((buffer (get-buffer "*Wasabi*")))
+    (with-current-buffer buffer
+      (and (derived-mode-p 'wasabi-mode)
+           wasabi--state
+           (map-elt wasabi--state :client)
+           (eq (map-elt (map-elt wasabi--state :status) :type) 'ready)))))
+
+(cl-defun wasabi--schedule-message (&key chat-jid chat-name body send-at reply-quote)
+  "Store and arm a scheduled outgoing text message.
+CHAT-JID, CHAT-NAME, BODY, SEND-AT (a time value) and REPLY-QUOTE are
+stored as an entry in `wasabi--scheduled-messages'."
+  (unless wasabi--scheduled-loaded
+    (wasabi--load-scheduled-messages))
+  (let ((entry (list (cons :id (format "%.6f-%d" (float-time) (random 1000000)))
+                     (cons :chat-jid (wasabi--canonical-jid chat-jid))
+                     (cons :chat-name chat-name)
+                     (cons :body body)
+                     (cons :send-at (float-time send-at))
+                     (cons :reply-quote reply-quote)
+                     (cons :attempts 0))))
+    (push entry wasabi--scheduled-messages)
+    (wasabi--save-scheduled-messages)
+    (wasabi--arm-scheduled-message entry)
+    entry))
+
+(defun wasabi--cancel-scheduled-message (id)
+  "Cancel the scheduled message with ID.  Return non-nil if found."
+  (when (wasabi--scheduled-message-by-id id)
+    (wasabi--remove-scheduled-message id)
+    (wasabi--save-scheduled-messages)
+    t))
+
+(defun wasabi--parse-scheduled-time (input &optional now)
+  "Parse INPUT as a send time, returning a time value.
+Accepted forms are +N(s|m|h|d), HH:MM, and YYYY-MM-DD HH:MM[:SS].
+A bare time earlier today means tomorrow.  With NOW, use it as the
+current time."
+  (let ((now (or now (current-time)))
+        (input (string-trim input)))
+    (when (string-empty-p input)
+      (user-error "No time given"))
+    (cond
+     ((string-match "\\`\\+\\([0-9]+\\)\\([smhd]\\)\\'" input)
+      (let ((n (string-to-number (match-string 1 input)))
+            (unit (pcase (match-string 2 input)
+                    ("s" 1) ("m" 60) ("h" 3600) ("d" 86400))))
+        (time-add now (seconds-to-time (* n unit)))))
+     (t
+      (let* ((parsed (condition-case nil
+                         (parse-time-string input)
+                       (error (user-error "Couldn't understand time %s" input))))
+             (now-parts (decode-time now))
+             (time-only (and (nth 2 parsed) (nth 1 parsed)
+                             (null (nth 3 parsed))
+                             (null (nth 4 parsed))
+                             (null (nth 5 parsed))))
+             (time (condition-case nil
+                       (encode-time
+                        (list (or (nth 0 parsed) 0)
+                              (or (nth 1 parsed) 0)
+                              (or (nth 2 parsed) 0)
+                              (or (nth 3 parsed) (nth 3 now-parts))
+                              (or (nth 4 parsed) (nth 4 now-parts))
+                              (or (nth 5 parsed) (nth 5 now-parts))
+                              nil -1 nil))
+                     (error (user-error "Couldn't understand time %s" input)))))
+        (when (and time-only (not (time-less-p now time)))
+          (setq time (time-add time (seconds-to-time 86400))))
+        (when (not (time-less-p now time))
+          (user-error "That time has already passed"))
+        time)))))
+
+(defun wasabi--scheduled-message-due (id)
+  "Send scheduled message ID if the session is ready, or wait and retry."
+  (remhash id wasabi--scheduled-timers)
+  (when-let ((entry (wasabi--scheduled-message-by-id id)))
+    (cond
+     ((not (wasabi--session-ready-p))
+      (wasabi--arm-scheduled-message entry wasabi--scheduled-wait-delay))
+     ((> (map-elt entry :send-at) (float-time))
+      (wasabi--arm-scheduled-message entry))
+     (t
+      (wasabi--send-scheduled-message entry)))))
+
+(defun wasabi--send-scheduled-message (entry)
+  "Send scheduled message ENTRY through the active session."
+  (let* ((chat-jid (map-elt entry :chat-jid))
+         (body (map-elt entry :body))
+         (reply-quote (map-elt entry :reply-quote)))
+    (condition-case err
+        (with-current-buffer (wasabi--buffer)
+          (wasabi--send-chat-send-text-request
+           :phone (wasabi--canonical-jid chat-jid)
+           :body body
+           :context-info (when reply-quote
+                           `((StanzaID . ,(map-elt reply-quote :id))
+                             (Participant . ,(map-elt reply-quote :participant))))
+           :quoted-text (map-elt reply-quote :text)
+           :on-success (lambda (response)
+                         (wasabi--scheduled-message-sent entry response))
+           :on-failure (lambda (error)
+                         (wasabi--scheduled-message-failed entry error))))
+      (error
+       (wasabi--scheduled-message-failed
+        entry
+        (list (cons 'message (error-message-string err))))))))
+
+(defun wasabi--scheduled-message-sent (entry response)
+  "Finish scheduled message ENTRY after RESPONSE says it was sent."
+  (let* ((id (map-elt entry :id))
+         (chat-jid (map-elt entry :chat-jid))
+         (chat-name (or (map-elt entry :chat-name) chat-jid))
+         (body (map-elt entry :body))
+         (reply-quote (map-elt entry :reply-quote))
+         (timestamp (wasabi--send-response-timestamp response))
+         (message `((:sender-name . "Me")
+                    (:timestamp . ,timestamp)
+                    (:content . ,body)
+                    (:message-id . ,(map-elt response 'Id))
+                    (:from-me . t)
+                    (:quote . ,reply-quote))))
+    (wasabi--remove-scheduled-message id)
+    (wasabi--save-scheduled-messages)
+    (wasabi-chat--remember-sent-quote (map-elt response 'Id) reply-quote)
+    (when-let ((chat-buffer (wasabi-chat--find-buffer chat-jid)))
+      (with-current-buffer chat-buffer
+        (wasabi-chat--append-message message)
+        (wasabi-chat--send-read-receipts)))
+    (wasabi-chat--note-sent chat-jid timestamp)
+    (message "Sent scheduled message to %s" chat-name)))
+
+(defun wasabi--scheduled-message-failed (entry error)
+  "Handle failure to send scheduled message ENTRY, with ERROR."
+  (let* ((id (map-elt entry :id))
+         (chat-name (or (map-elt entry :chat-name)
+                        (map-elt entry :chat-jid)))
+         (attempts (1+ (or (map-elt entry :attempts) 0)))
+         (reason (or (map-elt error 'message) "unknown error")))
+    (wasabi--log "Scheduled message to %s failed (attempt %d): %s"
+                 chat-name attempts reason)
+    (if (< attempts wasabi--scheduled-max-attempts)
+        (let ((updated (copy-alist entry)))
+          (map-put! updated :attempts attempts)
+          (map-put! updated :send-at (+ (float-time)
+                                        wasabi--scheduled-retry-delay))
+          (wasabi--replace-scheduled-message updated)
+          (wasabi--save-scheduled-messages)
+          (wasabi--arm-scheduled-message updated)
+          (message "Scheduled message to %s failed; retrying in %ds"
+                   chat-name wasabi--scheduled-retry-delay))
+      (wasabi--remove-scheduled-message id)
+      (wasabi--save-scheduled-messages)
+      (message "Scheduled message to %s failed: %s" chat-name reason))))
+
 (cl-defun wasabi--send-chat-send-image-request (&key phone image caption on-success on-failure)
   "Send IMAGE, a data URL, to PHONE with an optional CAPTION.
 Calls ON-SUCCESS with the response when the image is sent.
@@ -1984,6 +2272,9 @@ FACE when non-nil applies the specified face to the text."
                 #'wasabi--redraw-loading-message nil t)
       (add-hook 'window-configuration-change-hook
                 #'wasabi--redraw-loading-message nil t)
+      (unless wasabi--scheduled-loaded
+        (wasabi--load-scheduled-messages))
+      (wasabi--arm-scheduled-messages)
       (wasabi--initialize :wasabi-buffer wasabi-buffer))
     (switch-to-buffer wasabi-buffer)
     (wasabi--refresh)))
@@ -2496,6 +2787,7 @@ For example, shut down wuzapi process."
   ;; process here: killing a buffer must return immediately, and wuzapi
   ;; exits on SIGTERM without needing us to block Emacs.
   (wasabi--cancel-timers)
+  (wasabi--cancel-scheduled-timers)
   (wasabi--flush-pending-data)
   (when-let ((client (and wasabi--state (map-elt wasabi--state :client))))
     (wasabi--shutdown-client client nil)))
